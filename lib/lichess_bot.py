@@ -1182,8 +1182,8 @@ def log_python_and_libraries() -> None:
     logger.debug(text)
 
 
-def start_lichess_bot() -> None:
-    """Parse arguments passed to lichess-bot.py and starts lichess-bot."""
+def start_lichess_bot() -> Configuration:
+    """Parse arguments passed to lichess-bot.py and starts lichess-bot. Returns config for restart handling."""
     parser = argparse.ArgumentParser(description="Play on Lichess with a bot")
     parser.add_argument("-u", action="store_true", help="Upgrade your account to a bot account.")
     parser.add_argument("-v", action="store_true", help="Make output more verbose. Include all communication with lichess.")
@@ -1223,6 +1223,8 @@ def start_lichess_bot() -> None:
     else:
         logger.error(f"{username} is not a bot account. Please upgrade it to a bot account!")
     logging.shutdown()
+    
+    return CONFIG
 
 
 def check_python_version() -> None:
@@ -1261,15 +1263,38 @@ def check_python_version() -> None:
 def start_program() -> None:
     """Start lichess-bot and restart when needed."""
     multiprocessing.set_start_method("spawn")
+    config = None
+    retry_count = 0
+    
     try:
         while should_restart():
             disable_restart()
             # Restart on network errors.
             try:
-                start_lichess_bot()
+                config = start_lichess_bot()
+                retry_count = 0  # Reset counter on successful start
             except RequestException:
+                retry_count += 1
+                
+                # Use config values if available, otherwise use defaults
+                max_retries = config.network_restart_max_retries if config else 5
+                base_delay = config.network_restart_base_delay if config else 10
+                
+                logger.exception(f"Network error occurred (attempt {retry_count}/{max_retries}):")
+                
+                if retry_count >= max_retries:
+                    logger.error(f"Maximum retry attempts ({max_retries}) reached. Stopping bot.")
+                    logger.error("Please check your internet connection and DNS settings.")
+                    logger.error("The bot will now exit gracefully.")
+                    break
+                
+                # Exponential backoff: 10s, 30s, 60s, 120s, 300s
+                delay = min(base_delay * (3 ** (retry_count - 1)), 300)
+                logger.info(f"Will retry in {delay} seconds...")
                 stop.restart = True
-                logger.exception("Restarting lichess-bot due to a network error:")
+                time.sleep(delay)
+                continue
+                
             if stop.terminated or stop.force_quit:
                 logger.info("Termination requested - stopping restart cycle")
                 break

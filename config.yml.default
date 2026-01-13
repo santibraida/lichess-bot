@@ -1,6 +1,10 @@
 token: "xxxxxxxxxxxxxxxxxxxxxx"    # Lichess OAuth2 Token.
 url: "https://lichess.org/"        # Lichess base URL.
 
+# Network restart settings (optional)
+# network_restart_max_retries: 5   # Maximum number of restart attempts on network errors (default: 5)
+# network_restart_base_delay: 10   # Base delay in seconds before retrying (default: 10). Uses exponential backoff.
+
 engine:                            # Engine settings.
   dir: "./engines/"                # Directory containing the engine. This can be an absolute path or one relative to lichess-bot/.
   name: "engine_name"              # Binary name of the engine to use.
