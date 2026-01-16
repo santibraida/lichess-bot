@@ -1,7 +1,6 @@
 """Test lichess-bot."""
 import yaml
 import chess
-import chess.engine
 import threading
 import os
 import sys
@@ -95,7 +94,7 @@ def run_bot(raw_config: CONFIG_DICT_TYPE, logging_level: int) -> bool:
     li = test_bot.lichess.Lichess(move_queue, board_queue, clock_queue)
 
     user_profile = li.get_profile()
-    username = user_profile["username"]
+    username = user_profile.get("username", "TestBot")
     if user_profile.get("title") != "BOT":
         return False
     logger.info(f"Welcome {username}!")

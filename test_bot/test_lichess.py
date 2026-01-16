@@ -29,8 +29,10 @@ def test_lichess() -> None:
     assert li.get_ongoing_games() == []
     assert li.is_online("NNWithSF") is False
     public_data = li.get_public_data("lichapibot")
-    for key in public_data["perfs"]:
-        public_data["perfs"][key]["rd"] = 0
+    perfs = public_data.get("perfs")
+    if perfs:
+        for key in perfs:
+            perfs[key]["rd"] = 0
     assert public_data == {"blocking": False, "count": {"all": 15774, "bookmark": 0, "draw": 3009,
                                                         "import": 0, "loss": 6423,
                                                         "me": 0, "playing": 0, "rated": 15121, "win": 6342},

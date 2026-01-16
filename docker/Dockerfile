@@ -15,8 +15,8 @@ WORKDIR $LICHESS_DIR
 
 COPY . .
 
-RUN python3 -m pip install --no-cache-dir -r requirements.txt
+RUN python3 -m pip install --no-cache-dir -r requirements.txt && \
+	chmod +x docker/copy_files.sh && ln -s $LICHESS_DIR/config/config.yml config.yml
 
-RUN chmod +x docker/copy_files.sh && ln -s $LICHESS_DIR/config/config.yml config.yml
-
-CMD docker/copy_files.sh && python3 lichess-bot.py ${OPTIONS} --disable_auto_logging
+ENTRYPOINT ["docker/copy_files.sh"]
+CMD ["python3", "lichess-bot.py", "--disable_auto_logging"]

@@ -447,8 +447,8 @@ def close_pool(pool: POOL_TYPE, active_games: set[str], config: Configuration) -
 def next_event(control_queue: CONTROL_QUEUE_TYPE) -> EventType:
     """Get the next event from the control queue."""
     try:
-        event = control_queue.get()
-        if event is None:
+        event: EventType | None = control_queue.get()
+        if not event:
             return {}
         event_type = event.get("type")
         if not event_type:

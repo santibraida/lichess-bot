@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 import pytest
 from urllib3.exceptions import HTTPError
 
-from lib.blocklist import BlocklistData, _parse_block_list_from_url, OnlineBlocklist
+from lib.blocklist import BlocklistData, parse_block_list_from_url, OnlineBlocklist
 
 
 def test_parse_block_list_from_url_success() -> None:
@@ -18,7 +18,7 @@ def test_parse_block_list_from_url_success() -> None:
     old_data = BlocklistData([], None)
 
     with patch("lib.blocklist.requests.get", return_value=mock_response):
-        result = _parse_block_list_from_url("http://example.com/blocklist", old_data)
+        result = parse_block_list_from_url("http://example.com/blocklist", old_data)
 
     assert result.users == ["user1", "user2", "user3"]
     assert result.etag == "test-etag-123"
@@ -43,7 +43,7 @@ def test_parse_block_list_from_url__several_line_breaks() -> None:
         mock_response.text = text
 
         with patch("lib.blocklist.requests.get", return_value=mock_response):
-            result = _parse_block_list_from_url("http://example.com/blocklist", old_data)
+            result = parse_block_list_from_url("http://example.com/blocklist", old_data)
 
         assert result.users == ["user1", "user2", "user3"]
         assert result.etag == "test-etag-123"
@@ -58,7 +58,7 @@ def test_parse_block_list_from_url_not_modified() -> None:
     old_data = BlocklistData(["cached_user1", "cached_user2"], "old-etag")
 
     with patch("lib.blocklist.requests.get", return_value=mock_response):
-        result = _parse_block_list_from_url("http://example.com/blocklist", old_data)
+        result = parse_block_list_from_url("http://example.com/blocklist", old_data)
 
     assert result.users == ["cached_user1", "cached_user2"]
     assert result.etag == "old-etag"
@@ -75,7 +75,7 @@ def test_parse_block_list_from_url_with_etag_header() -> None:
     old_data = BlocklistData([], "existing-etag")
 
     with patch("lib.blocklist.requests.get", return_value=mock_response) as mock_get:
-        _parse_block_list_from_url("http://example.com/blocklist", old_data)
+        parse_block_list_from_url("http://example.com/blocklist", old_data)
         mock_get.assert_called_once_with(
             "http://example.com/blocklist",
             headers={"If-None-Match": "existing-etag"},
@@ -94,7 +94,7 @@ def test_parse_block_list_from_url_without_etag_header() -> None:
     old_data = BlocklistData([], None)
 
     with patch("lib.blocklist.requests.get", return_value=mock_response) as mock_get:
-        _parse_block_list_from_url("http://example.com/blocklist", old_data)
+        parse_block_list_from_url("http://example.com/blocklist", old_data)
         mock_get.assert_called_once_with(
             "http://example.com/blocklist",
             headers={},
@@ -113,7 +113,7 @@ def test_parse_block_list_from_url_strips_whitespace() -> None:
     old_data = BlocklistData([], None)
 
     with patch("lib.blocklist.requests.get", return_value=mock_response):
-        result = _parse_block_list_from_url("http://example.com/blocklist", old_data)
+        result = parse_block_list_from_url("http://example.com/blocklist", old_data)
 
     assert result.users == ["user1", "user2", "user3"]
 
@@ -129,7 +129,7 @@ def test_parse_block_list_from_url_empty_response() -> None:
     old_data = BlocklistData([], None)
 
     with patch("lib.blocklist.requests.get", return_value=mock_response):
-        result = _parse_block_list_from_url("http://example.com/blocklist", old_data)
+        result = parse_block_list_from_url("http://example.com/blocklist", old_data)
 
     assert result.users == []
 
@@ -145,7 +145,7 @@ def test_parse_block_list_from_url_no_etag_in_response() -> None:
     old_data = BlocklistData([], None)
 
     with patch("lib.blocklist.requests.get", return_value=mock_response):
-        result = _parse_block_list_from_url("http://example.com/blocklist", old_data)
+        result = parse_block_list_from_url("http://example.com/blocklist", old_data)
 
     assert result.users == ["user1", "user2"]
     assert result.etag is None
@@ -162,7 +162,7 @@ def test_parse_block_list_from_url_multiline_with_blanks() -> None:
     old_data = BlocklistData([], None)
 
     with patch("lib.blocklist.requests.get", return_value=mock_response):
-        result = _parse_block_list_from_url("http://example.com/blocklist", old_data)
+        result = parse_block_list_from_url("http://example.com/blocklist", old_data)
 
     assert result.users == ["user1", "user2", "user3"]
 
@@ -176,7 +176,7 @@ def test_parse_block_list_from_url__exception() -> None:
     old_data = BlocklistData([], None)
 
     with patch("lib.blocklist.requests.get", return_value=mock_response), pytest.raises(HTTPError):
-        _parse_block_list_from_url("http://example.com/blocklist", old_data)
+        parse_block_list_from_url("http://example.com/blocklist", old_data)
 
 
 def test_online_blocklist_refresh_success() -> None:

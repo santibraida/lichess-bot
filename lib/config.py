@@ -460,7 +460,7 @@ def load_config(config_file: str) -> Configuration:
     :param config_file: The filename of the config (usually `config.yml`).
     :return: A `Configuration` object containing the config.
     """
-    CONFIG = _load_config_with_inheritance(config_file)
+    CONFIG = load_config_with_inheritance(config_file)
 
     log_config(CONFIG)
 
@@ -475,7 +475,7 @@ def load_config(config_file: str) -> Configuration:
     return Configuration(CONFIG)
 
 
-def _deep_merge(base: CONFIG_DICT_TYPE, override: CONFIG_DICT_TYPE) -> CONFIG_DICT_TYPE:
+def deep_merge(base: CONFIG_DICT_TYPE, override: CONFIG_DICT_TYPE) -> CONFIG_DICT_TYPE:
     """
     Deep merge two dictionaries. Values in override take precedence.
     
@@ -486,13 +486,13 @@ def _deep_merge(base: CONFIG_DICT_TYPE, override: CONFIG_DICT_TYPE) -> CONFIG_DI
     result = base.copy()
     for key, value in override.items():
         if key in result and isinstance(result[key], dict) and isinstance(value, dict):
-            result[key] = _deep_merge(cast(CONFIG_DICT_TYPE, result[key]), cast(CONFIG_DICT_TYPE, value))
+            result[key] = deep_merge(cast(CONFIG_DICT_TYPE, result[key]), cast(CONFIG_DICT_TYPE, value))
         else:
             result[key] = value
     return result
 
 
-def _load_config_with_inheritance(config_file: str, loaded_files: set[str] | None = None) -> CONFIG_DICT_TYPE:
+def load_config_with_inheritance(config_file: str, loaded_files: set[str] | None = None) -> CONFIG_DICT_TYPE:
     """
     Load a config file with support for inheritance via 'extends' field.
     
@@ -511,13 +511,13 @@ def _load_config_with_inheritance(config_file: str, loaded_files: set[str] | Non
     
     with open(config_file) as stream:
         try:
-            CONFIG = yaml.safe_load(stream)
+            config = yaml.safe_load(stream)
         except Exception:
             logger.exception(f"There appears to be a syntax problem with {config_file}")
             raise
     
     # Check for inheritance
-    extends = CONFIG.pop("extends", None)
+    extends = config.pop("extends", None)
     if extends:
         # Resolve path relative to the current config file's directory
         config_dir = os.path.dirname(config_file) or "."
@@ -527,9 +527,9 @@ def _load_config_with_inheritance(config_file: str, loaded_files: set[str] | Non
             raise ValueError(f"Base config file not found: {base_config_path} (referenced from {config_file})")
         
         logger.info(f"Loading base config: {base_config_path}")
-        base_config = _load_config_with_inheritance(base_config_path, loaded_files)
+        base_config = load_config_with_inheritance(base_config_path, loaded_files)
         
         # Merge: base config first, then override with current config
-        CONFIG = _deep_merge(base_config, CONFIG)
+        config = deep_merge(base_config, config)
     
-    return CONFIG
+    return config

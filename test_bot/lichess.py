@@ -86,12 +86,14 @@ class GameStream(Response):
             wtime, btime, increment = self.clock_queue.get()
             self.clock_queue.task_done()
 
-            new_game_state = {"type": "gameState",
-                              "moves": " ".join(move.uci() for move in board.move_stack),
-                              "wtime": int(to_msec(wtime)),
-                              "btime": int(to_msec(btime)),
-                              "winc": int(to_msec(increment)),
-                              "binc": int(to_msec(increment))}
+            new_game_state: dict[str, str | int] = {
+                "type": "gameState",
+                "moves": " ".join(move.uci() for move in board.move_stack),
+                "wtime": int(to_msec(wtime)),
+                "btime": int(to_msec(btime)),
+                "winc": int(to_msec(increment)),
+                "binc": int(to_msec(increment))
+            }
 
             if board.is_game_over():
                 new_game_state["status"] = "outoftime"

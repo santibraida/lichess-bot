@@ -14,7 +14,16 @@ class BlocklistData:
     etag: str | None
 
 
-def _parse_block_list_from_url(url: str, old_data: BlocklistData) -> BlocklistData:
+def parse_block_list_from_url(url: str, old_data: BlocklistData) -> BlocklistData:
+    """Parse a blocklist from the given URL.
+    
+    Args:
+        url: The URL to fetch the blocklist from.
+        old_data: Previous blocklist data (used for ETag caching).
+        
+    Returns:
+        BlocklistData containing the parsed usernames and ETag.
+    """
     headers =  {"If-None-Match": old_data.etag} if old_data.etag else {}
     response = requests.get(url, headers=headers, timeout=15)
 
@@ -26,6 +35,11 @@ def _parse_block_list_from_url(url: str, old_data: BlocklistData) -> BlocklistDa
     block_list = [username for line in response.text.strip().splitlines() if (username := line.strip())]
 
     return BlocklistData(block_list, response.headers.get("ETag"))
+
+
+def _parse_block_list_from_url(url: str, old_data: BlocklistData) -> BlocklistData:
+    """Deprecated: Use parse_block_list_from_url instead."""
+    return parse_block_list_from_url(url, old_data)
 
 
 class OnlineBlocklist:

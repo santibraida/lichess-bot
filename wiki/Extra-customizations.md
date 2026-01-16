@@ -12,20 +12,46 @@ Only the named function will be used in lichess-bot.
 
 The function `is_supported_extra()` allows for finer control over which challenges from other players are accepted.
 It should use the data in the `Challenge` argument (see `lib/model.py`) and return `True` to accept the challenge or `False` to reject it.
-As an example, here's a version that will only only accept games where the bot plays black:
+
+**Function signature:**
 
 ```python
-def is_supported_extra(challenge):
+def is_supported_extra(challenge: model.Challenge) -> bool:
+    """Determine whether to accept a challenge."""
+    return True  # Accept by default
+```
+
+As an example, here's a version that will only accept games where the bot plays black:
+
+```python
+def is_supported_extra(challenge: model.Challenge) -> bool:
     return challenge.color == "white"
 ```
 
 For another example, this function will reject any board that contains queens:
 
 ```python
-def is_supported_extra(challenge):
+def is_supported_extra(challenge: model.Challenge) -> bool:
     # https://en.wikipedia.org/wiki/Forsyth%E2%80%93Edwards_Notation
     starting_position = challenge.initial_fen
     return starting_position != "startpos" and "Q" not in starting_position.upper()
+```
+
+Here's a more advanced example that limits the number of games per day:
+
+```python
+def is_supported_extra(challenge: model.Challenge) -> bool:
+    # Reject if approaching daily limit (Lichess allows 100 bot games per day)
+    games_today = count_games_played_today()
+    if games_today >= 95:
+        return False
+
+    # Reject ultra-short games from unrated opponents
+    base_time = challenge.base or 0
+    if base_time < 60 and challenge.challenger.rating == 0:
+        return False
+
+    return True
 ```
 
 The body of the function can be as complex as needed and combine any conditions to suit the needs of the bot.
@@ -34,18 +60,46 @@ Information within the `Challenge` instance is detailed in the [Lichess API docu
 ## Tailoring engine options
 
 The function `game_specific_options()` can modify the engine options for UCI and XBoard engines based on aspects of the game about to be played.
-It use the data in the `Game` argument (see `lib/model.py`) and return a dictionary of `str` to values.
+It uses the data in the `Game` argument (see `lib/model.py`) and should return a dictionary of `str` to values.
 This dictionary will add or replace values in the `uci_options` or `xboard_options` section of the bot's configuration file.
-For example, this version of the function will changes the move overhead value for longer games:
+
+**Function signature:**
+
+```python
+def game_specific_options(game: model.Game) -> dict[str, Any]:
+    """Return a dictionary of engine options based on game aspects."""
+    return {}  # Return empty dict to use config defaults
+```
+
+For example, this version of the function will change the move overhead value for longer games:
 
 ```python
 from datetime import timedelta
+from lib import model
+from typing import Any
 
-def game_specific_options(game):
+def game_specific_options(game: model.Game) -> dict[str, Any]:
     if game.clock_initial >= timedelta(minutes=5):
         return {"Move Overhead": 5000}
     else:
-        return {}
+        return {"Move Overhead": 100}
 ```
 
-Returning an empty dictionary leaves the engine options unchanged.
+Another example that adjusts skill level based on opponent rating:
+
+```python
+def game_specific_options(game: model.Game) -> dict[str, Any]:
+    opponent_rating = game.opponent.rating or 1500
+    my_rating = game.me.rating or 1500
+
+    # Reduce skill for weaker opponents
+    if opponent_rating < my_rating - 200:
+        return {"Skill Level": 10}
+    # Increase strength against stronger opponents
+    elif opponent_rating > my_rating + 200:
+        return {"Skill Level": 20}
+
+    return {}  # Use defaults for similar-rated opponents
+```
+
+Returning an empty dictionary leaves the engine options unchanged. This is recommended as it allows all optimizations to be managed in `config.yml`.

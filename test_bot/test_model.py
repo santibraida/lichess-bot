@@ -52,7 +52,7 @@ def test_challenge() -> None:
     assert challenge_model.rated is False
     assert challenge_model.variant == "standard"
     assert challenge_model.speed == "bullet"
-    assert challenge_model.time_control["show"] == "1.5+1"
+    assert challenge_model.time_control.get("show") == "1.5+1"
     assert challenge_model.color == "white"
     assert challenge_model.is_supported(configuration, recent_challenges, Counter(), online_block_list) == (True, "")
 
@@ -98,13 +98,13 @@ def test_player() -> None:
 
 def test_is_chess_960() -> None:
     """Test the is_chess_960 function."""
-    items = [
+    items: list[dict[str, str | bool]] = [
         {"fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", "type": "standard", "is_960": False},
         {"fen": "brnkrqnb/pppppppp/8/8/8/8/PPPPPPPP/BRNKRQNB w KQkq - 0 1", "type": "960", "is_960": True},  # pos1
         {"fen": "nrbbnkqr/pppppppp/8/8/8/8/PPPPPPPP/NRBBNKQR w KQkq - 0 1", "type": "960", "is_960": True},  # pos2
     ]
     for item in items:
-        fen = str(item["fen"])
-        expected = item["is_960"]
+        fen: str = item["fen"]  # type: ignore
+        expected: bool = item["is_960"]  # type: ignore
         result = model.is_chess_960(fen)
         assert result == expected
