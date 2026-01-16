@@ -24,32 +24,38 @@ class Challenge:
 
     def __init__(self, challenge_info: ChallengeType, user_profile: UserProfileType) -> None:
         """:param user_profile: Information about our bot."""
-        self.id = challenge_info["id"]
-        self.rated = challenge_info["rated"]
-        self.variant = challenge_info["variant"]["key"]
-        self.perf_name = challenge_info["perf"]["name"]
-        self.speed = challenge_info["speed"]
+        self.id = challenge_info.get("id", "")
+        self.rated = challenge_info.get("rated", False)
+        self.variant = challenge_info.get("variant", {}).get("key", "")
+        self.perf_name = challenge_info.get("perf", {}).get("name", "")
+        self.speed = challenge_info.get("speed", "")
         self.increment = challenge_info.get("timeControl", {}).get("increment")
         self.base = challenge_info.get("timeControl", {}).get("limit")
         self.days = challenge_info.get("timeControl", {}).get("daysPerTurn")
         self.challenger = Player(challenge_info.get("challenger") or {})
         self.challenge_target = Player(challenge_info.get("destUser") or {})
-        self.from_self = self.challenger.name == user_profile["username"]
+        self.from_self = self.challenger.name == user_profile.get("username", "")
         self.initial_fen = challenge_info.get("initialFen", "startpos")
-        color = challenge_info["color"]
-        self.color = color if color != "random" else challenge_info["finalColor"]
-        self.time_control = challenge_info["timeControl"]
+        color = challenge_info.get("color", "")
+        self.color = color if color != "random" else challenge_info.get("finalColor", "")
+        self.time_control = challenge_info.get("timeControl", {})
 
     def is_supported_variant(self, challenge_cfg: Configuration) -> bool:
         """Check whether the variant is supported."""
-        if self.variant not in challenge_cfg.variants:
+        import logging
+        logger = logging.getLogger(__name__)
+        
+        # Case-insensitive variant comparison
+        supported_variants_lower = [v.lower() for v in challenge_cfg.variants]
+        if self.variant.lower() not in supported_variants_lower:
+            logger.info(f"Challenge {self.id}: Variant '{self.variant}' not in supported list: {challenge_cfg.variants}")
             return False
 
         if self.initial_fen == "startpos":
             return True
 
         if is_chess_960(self.initial_fen):
-            return "chess960" in challenge_cfg.variants
+            return any(v.lower() == "chess960" for v in challenge_cfg.variants)
 
         return True
 
@@ -173,26 +179,26 @@ class Game:
     def __init__(self, game_info: GameEventType, username: str, base_url: str, abort_time: datetime.timedelta) -> None:
         """:param abort_time: How long to wait before aborting the game."""
         self.username = username
-        self.id = game_info["id"]
+        self.id = game_info.get("id", "")
         self.speed = game_info.get("speed")
         clock = game_info.get("clock") or {}
         ten_years_in_ms = to_msec(years(10))
         self.clock_initial = msec(clock.get("initial", ten_years_in_ms))
         self.clock_increment = msec(clock.get("increment", 0))
         self.perf_name = (game_info.get("perf") or {}).get("name", "{perf?}")
-        self.variant_name = game_info["variant"]["name"]
+        self.variant_name = game_info.get("variant", {}).get("name", "")
         self.mode = "rated" if game_info.get("rated") else "casual"
-        self.white = Player(game_info["white"])
-        self.black = Player(game_info["black"])
+        self.white = Player(game_info.get("white") or {})
+        self.black = Player(game_info.get("black") or {})
         self.initial_fen = game_info.get("initialFen")
-        self.state = game_info["state"]
+        self.state = game_info.get("state", {})
         self.is_white = (self.white.name or "").lower() == username.lower()
         self.my_color = "white" if self.is_white else "black"
         self.opponent_color = "black" if self.is_white else "white"
         self.me = self.white if self.is_white else self.black
         self.opponent = self.black if self.is_white else self.white
         self.base_url = base_url
-        self.game_start = datetime.datetime.fromtimestamp(to_seconds(msec(game_info["createdAt"])),
+        self.game_start = datetime.datetime.fromtimestamp(to_seconds(msec(game_info.get("createdAt", 0))),
                                                           tz=datetime.timezone.utc)
         self.abort_time = Timer(abort_time)
         self.terminate_time = Timer(self.clock_initial + self.clock_increment + abort_time + seconds(60))
@@ -221,7 +227,7 @@ class Game:
         """Whether the game can be aborted."""
         # Moves are separated by spaces. A game is abortable when less
         # than two moves (one from each player) have been played.
-        return " " not in self.state["moves"]
+        return " " not in self.state.get("moves", "")
 
     def ping(self, abort_in: datetime.timedelta, terminate_in: datetime.timedelta, disconnect_in: datetime.timedelta) -> None:
         """
@@ -250,8 +256,8 @@ class Game:
 
     def my_remaining_time(self) -> datetime.timedelta:
         """How many seconds we have left."""
-        wtime = msec(self.state["wtime"])
-        btime = msec(self.state["btime"])
+        wtime = msec(self.state.get("wtime", 0))
+        btime = msec(self.state.get("btime", 0))
         return wtime if self.is_white else btime
 
     def result(self) -> str:
@@ -293,13 +299,13 @@ class Player:
         self.title = player_info.get("title")
         self.rating = player_info.get("rating")
         self.provisional = player_info.get("provisional")
-        self.aiLevel = player_info.get("aiLevel")
-        self.is_bot = self.title == "BOT" or self.aiLevel is not None
-        self.name = f"AI level {self.aiLevel}" if self.aiLevel else player_info.get("name", "")
+        self.ai_level = player_info.get("aiLevel")
+        self.is_bot = self.title == "BOT" or self.ai_level is not None
+        self.name = f"AI level {self.ai_level}" if self.ai_level else player_info.get("name", "")
 
     def __str__(self) -> str:
         """Get a string representation of `Player`."""
-        if self.aiLevel:
+        if self.ai_level:
             return self.name
         rating = f'{self.rating}{"?" if self.provisional else ""}'
         return f'{self.title or ""} {self.name} ({rating})'.strip()

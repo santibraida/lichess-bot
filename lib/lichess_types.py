@@ -109,12 +109,12 @@ class InfoStrDict(TypedDict, total=False):
     string: str
     ponderpv: str
     Source: str
-    Pv: str
+    FormattedPv: str  # Formatted PV for display
 
 
 InfoDictKeys: TypeAlias = Literal["score", "pv", "depth", "seldepth", "time", "nodes", "nps", "tbhits", "multipv", "currmove",
                        "currmovenumber", "hashfull", "cpuload", "refutation", "currline", "ebf", "wdl", "string",
-                       "ponderpv", "Source", "Pv"]
+                       "ponderpv", "Source", "FormattedPv"]
 
 
 InfoDictValue: TypeAlias = (PovScore | list[Move] | int | float | str | Move | dict[Move, list[Move]] |
@@ -420,8 +420,6 @@ class OnlineType(TypedDict, total=False):
 
     # chessdb (opening & egtb)
     status: str
-    # moves: list[ChessDBMoveType]
-    # ply: str  (duplicate)
     score: int
     # depth: int  (duplicate)
     pv: list[str]

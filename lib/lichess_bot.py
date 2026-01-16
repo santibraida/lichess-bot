@@ -8,6 +8,7 @@ import json
 import logging
 import logging.handlers
 import multiprocessing
+import multiprocessing.pool
 import signal
 import time
 import datetime
@@ -24,13 +25,15 @@ import glob
 import platform
 import importlib.metadata
 import contextlib
+from typing import cast
 from lib.blocklist import OnlineBlocklist
 from lib.config import load_config, Configuration, log_config
 from lib.conversation import Conversation, ChatLine
 from lib.timer import Timer, seconds, msec, hours, to_seconds
 from lib.lichess import stop
-from lib.lichess_types import (UserProfileType, EventType, GameType, GameEventType, CONTROL_QUEUE_TYPE,
-                               CORRESPONDENCE_QUEUE_TYPE, LOGGING_QUEUE_TYPE, PGN_QUEUE_TYPE)
+from lib.lichess_types import (UserProfileType, EventType, GameType, GameEventType,
+                               CONTROL_QUEUE_TYPE, CORRESPONDENCE_QUEUE_TYPE, LOGGING_QUEUE_TYPE,
+                               PGN_QUEUE_TYPE, InfoStrDict)
 from requests.exceptions import (ChunkedEncodingError, ConnectionError as RequestsConnectionError, HTTPError, ReadTimeout,
                                  RequestException)
 from rich.logging import RichHandler
@@ -196,8 +199,8 @@ def logging_configurer(level: int, filename: str | None, disable_auto_logs: bool
                                                                       backupCount=7)
         auto_file_handler.setLevel(logging.DEBUG)
 
-        FORMAT = "%(asctime)s %(name)s (%(filename)s:%(lineno)d) %(levelname)s %(message)s"
-        file_formatter = logging.Formatter(FORMAT)
+        log_format = "%(asctime)s %(name)s (%(filename)s:%(lineno)d) %(levelname)s %(message)s"
+        file_formatter = logging.Formatter(log_format)
         auto_file_handler.setFormatter(file_formatter)
         all_handlers.append(auto_file_handler)
 
@@ -280,7 +283,7 @@ def start(li: lichess.Lichess, user_profile: UserProfileType, config: Configurat
     pgn_listener = multiprocessing.Process(target=write_pgn_records,
                                            args=(pgn_queue,
                                                  config,
-                                                 user_profile["username"]))
+                                                 user_profile.get("username", "")))
     pgn_listener.start()
 
     thread_logging_configurer(logging_queue)
@@ -347,12 +350,12 @@ def lichess_bot_main(li: lichess.Lichess,
 
     all_games = li.get_ongoing_games() or []
     prune_takeback_records(all_games)
-    startup_correspondence_games = [game["gameId"]
+    startup_correspondence_games = [game.get("gameId", "")
                                     for game in all_games
-                                    if game["speed"] == "correspondence"]
-    active_games = {game["gameId"]
+                                    if game.get("speed") == "correspondence"]
+    active_games = {game.get("gameId", "")
                     for game in all_games
-                    if game["gameId"] not in startup_correspondence_games}
+                    if game.get("gameId") not in startup_correspondence_games}
     low_time_games: list[GameType] = []
 
     last_check_online_time = Timer(hours(1))
@@ -378,18 +381,19 @@ def lichess_bot_main(li: lichess.Lichess,
             if not event:
                 continue
 
-            if event["type"] == "terminated":
+            if event.get("type") == "terminated":
                 stop.restart = True
-                logger.debug(f"Terminating exception:\n{event['error']}")
+                logger.debug(f"Terminating exception:\n{event.get('error', 'Unknown error')}")
                 control_queue.task_done()
                 break
 
-            if event["type"] == "local_game_done":
-                active_games.discard(event["game"]["id"])
+            if event.get("type") == "local_game_done":
+                game_data = event.get("game", {})
+                active_games.discard(game_data.get("id", ""))
                 matchmaker.game_done()
                 log_proc_count("Freed", active_games)
                 one_game_completed = True
-            elif event["type"] == "challenge":
+            elif event.get("type") == "challenge":
                 handle_challenge(event,
                                  li,
                                  challenge_queue,
@@ -397,12 +401,13 @@ def lichess_bot_main(li: lichess.Lichess,
                                  user_profile,
                                  recent_bot_challenges,
                                  online_block_list)
-            elif event["type"] == "challengeDeclined":
+            elif event.get("type") == "challengeDeclined":
                 matchmaker.declined_challenge(event)
-            elif event["type"] == "challengeCanceled":
-                active_games.discard(event["challenge"]["id"])
+            elif event.get("type") == "challengeCanceled":
+                challenge_data = event.get("challenge", {})
+                active_games.discard(challenge_data.get("id", ""))
                 log_proc_count("Freed", active_games)
-            elif event["type"] == "gameStart":
+            elif event.get("type") == "gameStart":
                 matchmaker.accepted_challenge(event)
                 start_game(event,
                            pool,
@@ -445,6 +450,9 @@ def next_event(control_queue: CONTROL_QUEUE_TYPE) -> EventType:
         event = control_queue.get()
         if event is None:
             return {}
+        event_type = event.get("type")
+        if not event_type:
+            return {}
     except InterruptedError:
         return {}
 
@@ -473,9 +481,9 @@ def check_in_on_correspondence_games(pool: POOL_TYPE,
     """Start correspondence games."""
     global correspondence_games_to_start
 
-    if event["type"] == "correspondence_ping":
+    if event.get("type") == "correspondence_ping":
         correspondence_games_to_start = correspondence_queue.qsize()
-    elif event["type"] != "local_game_done":
+    elif event.get("type") != "local_game_done":
         return
 
     if challenge_queue:
@@ -493,7 +501,7 @@ def start_low_time_games(low_time_games: list[GameType], active_games: set[str],
     """Start the games based on how much time we have left."""
     low_time_games.sort(key=lambda g: g.get("secondsLeft", math.inf))
     while low_time_games and len(active_games) < max_games:
-        game_id = low_time_games.pop(0)["id"]
+        game_id = low_time_games.pop(0).get("id", "")
         start_game_thread(active_games, game_id, play_game_args, pool)
 
 
@@ -519,7 +527,7 @@ def check_online_status(li: lichess.Lichess, user_profile: UserProfileType, last
     """Check if lichess.org thinks the bot is online or not. If it isn't, we restart it."""
     if last_check_online_time.is_expired():
         try:
-            if not li.is_online(user_profile["id"]):
+            if not li.is_online(user_profile.get("id", "")):
                 logger.info("Will restart lichess-bot")
                 stop.restart = True
             last_check_online_time.reset()
@@ -548,7 +556,7 @@ def game_is_active(li: lichess.Lichess, game_id: str) -> bool:
     active_games = li.get_ongoing_games()
     if active_games is None:
         return True
-    return game_id in (ongoing_game["gameId"] for ongoing_game in active_games)
+    return game_id in (ongoing_game.get("gameId", "") for ongoing_game in active_games)
 
 
 def start_game_thread(active_games: set[str], game_id: str, play_game_args: PlayGameArgsType, pool: POOL_TYPE) -> None:
@@ -559,13 +567,14 @@ def start_game_thread(active_games: set[str], game_id: str, play_game_args: Play
 
     def game_error_handler(error: BaseException) -> None:
         logger.exception("Game ended due to error:", exc_info=error)
-        control_queue = play_game_args["control_queue"]
-        pgn_queue = play_game_args["pgn_queue"]
-        li = play_game_args["li"]
-        control_queue.put_nowait({"type": "local_game_done", "game": {"id": game_id}})
-        pgn_queue.put_nowait({"game": {"id": game_id,
-                                       "pgn": li.get_game_pgn(game_id),
-                                       "complete": not game_is_active(li, game_id)}})
+        control_queue = play_game_args.get("control_queue")
+        pgn_queue = play_game_args.get("pgn_queue")
+        li = play_game_args.get("li")
+        if control_queue and pgn_queue and li:
+            control_queue.put_nowait({"type": "local_game_done", "game": {"id": game_id}})
+            pgn_queue.put_nowait({"game": {"id": game_id,
+                                           "pgn": li.get_game_pgn(game_id),
+                                           "complete": not game_is_active(li, game_id)}})
 
     pool.apply_async(play_game,
                      kwds=play_game_args,
@@ -592,14 +601,15 @@ def start_game(event: EventType,
     :param active_games: A set of all the games that aren't correspondence games.
     :param low_time_games: A list of games, in which we don't have much time remaining.
     """
-    game_id = event["game"]["id"]
+    game_data = event.get("game", {})
+    game_id = game_data.get("id", "")
     if game_id in startup_correspondence_games:
         if enough_time_to_queue(event, config):
             logger.info(f"--- Enqueue {config.url + game_id}")
             correspondence_queue.put_nowait(game_id)
         else:
             logger.info(f"--- Will start {config.url + game_id} as soon as possible")
-            low_time_games.append(event["game"])
+            low_time_games.append(game_data)
         startup_correspondence_games.remove(game_id)
     else:
         start_game_thread(active_games, game_id, play_game_args, pool)
@@ -609,20 +619,20 @@ def enough_time_to_queue(event: EventType, config: Configuration) -> bool:
     """Check whether the correspondence must be started now or if it can wait."""
     corr_cfg = config.correspondence
     minimum_time = (corr_cfg.checkin_period + corr_cfg.move_time) * 10
-    game = event["game"]
-    return not game["isMyTurn"] or game.get("secondsLeft", math.inf) > minimum_time
+    game = event.get("game", {})
+    return not game.get("isMyTurn", False) or game.get("secondsLeft", math.inf) > minimum_time
 
 
 def handle_challenge(event: EventType, li: lichess.Lichess, challenge_queue: MULTIPROCESSING_LIST_TYPE,
                      challenge_config: Configuration, user_profile: UserProfileType,
                      recent_bot_challenges: defaultdict[str, list[Timer]], online_block_list: OnlineBlocklist) -> None:
     """Handle incoming challenges. It either accepts, declines, or queues them to accept later."""
-    chlng = model.Challenge(event["challenge"], user_profile)
+    chlng = model.Challenge(event.get("challenge", {}), user_profile)
     if chlng.from_self:
         return
 
     active_games = li.get_ongoing_games() or []
-    opponent_engagements = Counter(game["opponent"]["username"] for game in active_games)
+    opponent_engagements = Counter(game.get("opponent", {}).get("username", "Unknown") for game in active_games)
     opponent_engagements.update(challenge.challenger.name for challenge in challenge_queue)
 
     online_block_list.refresh()
@@ -643,6 +653,203 @@ def handle_challenge(event: EventType, li: lichess.Lichess, challenge_queue: MUL
 
 @backoff.on_exception(backoff.expo, BaseException, max_time=600, giveup=lichess.is_final,  # type: ignore[arg-type]
                       on_backoff=lichess.backoff_handler)
+def _setup_game_and_engine(li: lichess.Lichess,
+                           game_id: str,
+                           config: Configuration,
+                           user_profile: UserProfileType,
+                           abort_time: datetime.timedelta) -> tuple[model.Game | None, Iterator[bytes] | None]:
+    """Setup game and engine, validating variant support. Returns (game, lines) or (None, None) if invalid."""
+    response = li.get_game_stream(game_id)
+    lines = response.iter_lines()
+    initial_state = json.loads(next(lines).decode("utf-8"))
+    logger.debug(f"Initial state: {initial_state}")
+    
+    game = model.Game(initial_state, user_profile.get("username", ""), li.base_url, abort_time)
+    
+    # Safety check: Verify variant is supported (case-insensitive)
+    supported_variants_lower = [v.lower() for v in config.challenge.variants]
+    if game.variant_name.lower() not in supported_variants_lower:
+        logger.error(f"Game {game_id}: Variant '{game.variant_name}' is not supported. Aborting/resigning immediately.")
+        logger.error(f"Supported variants: {config.challenge.variants}")
+        try:
+            li.abort(game_id)
+        except Exception:
+            li.resign(game_id)
+        return None, None
+    
+    return game, lines
+
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class GameSession:
+    """Holds state for a single game session to reduce parameter passing."""
+
+    game: model.Game
+    engine: engine_wrapper.EngineWrapper
+    conversation: Conversation
+    li: lichess.Lichess
+    config: Configuration
+    engine_cfg: Configuration  # Required, set during initialization
+    board: chess.Board = field(default_factory=chess.Board)
+    prior_game: model.Game | None = None
+    takebacks_accepted: int = 0
+    max_takebacks_accepted: int = 0
+    stay_in_game: bool = True
+    move_attempted: bool = False
+
+    # Time settings
+    is_correspondence: bool = False
+    correspondence_move_time: datetime.timedelta = field(default_factory=lambda: seconds(0))
+    correspondence_disconnect_time: datetime.timedelta = field(default_factory=lambda: seconds(0))
+    disconnect_time: datetime.timedelta = field(default_factory=lambda: seconds(0))
+    move_overhead: datetime.timedelta = field(default_factory=lambda: seconds(0))
+    delay: datetime.timedelta = field(default_factory=lambda: seconds(0))
+    abort_time: datetime.timedelta = field(default_factory=lambda: seconds(0))
+    can_ponder: bool = False
+
+    # Greetings
+    hello: str = ""
+    goodbye: str = ""
+    hello_spectators: str = ""
+    goodbye_spectators: str = ""
+
+
+def _handle_chat_event(session: GameSession, upd: GameEventType) -> None:
+    """Handle a chatLine event."""
+    session.conversation.react(ChatLine(upd))
+
+
+def _execute_engine_move(session: GameSession) -> None:
+    """Execute the engine's move when it's our turn."""
+    session.disconnect_time = session.correspondence_disconnect_time
+    say_hello(session.conversation, session.hello, session.hello_spectators, session.board)
+    setup_timer = Timer()
+    print_move_number(session.board)
+    session.move_attempted = True
+    session.engine.play_move(
+        session.board, session.game, session.li, setup_timer, session.move_overhead,
+        session.can_ponder, session.is_correspondence, session.correspondence_move_time,
+        session.engine_cfg, fake_think_time(session.config, session.board, session.game)
+    )
+    time.sleep(to_seconds(session.delay))
+
+
+def _handle_game_over(session: GameSession) -> None:
+    """Handle game over state."""
+    tell_user_game_result(session.game, session.board)
+    session.engine.send_game_result(session.game, session.board)
+    session.conversation.send_message("player", session.goodbye)
+    session.conversation.send_message("spectator", session.goodbye_spectators)
+
+
+def _handle_takeback(session: GameSession) -> None:
+    """Handle opponent's takeback request."""
+    can_accept = session.takebacks_accepted < session.max_takebacks_accepted
+    if session.li.accept_takeback(session.game.id, can_accept):
+        session.takebacks_accepted += 1
+        record_takeback(session.game, session.takebacks_accepted)
+        session.engine.discard_last_move_commentary()
+
+
+def _handle_game_state_event(session: GameSession, upd: GameEventType) -> None:
+    """Handle a gameState event."""
+    session.game.state = upd
+    session.board = setup_board(session.game)
+    takeback_field = session.game.state.get("btakeback") if session.game.is_white else session.game.state.get("wtakeback")
+
+    if not is_game_over(session.game) and is_engine_move(session.game, session.prior_game, session.board):
+        _execute_engine_move(session)
+    elif is_game_over(session.game):
+        _handle_game_over(session)
+    elif takeback_field and not bot_to_move(session.game, session.board):
+        _handle_takeback(session)
+
+    wbtime = upd.get(engine_wrapper.wbtime(session.board), 0)
+    wbinc = upd.get(engine_wrapper.wbinc(session.board), 0)
+    terminate_time = msec(wbtime) + msec(wbinc) + seconds(60)
+    session.game.ping(session.abort_time, terminate_time, session.disconnect_time)
+    session.prior_game = copy.deepcopy(session.game)
+
+
+def _handle_connection_error(session: GameSession, error: Exception) -> None:
+    """Handle connection errors during game loop."""
+    stopped = isinstance(error, StopIteration)
+    session.stay_in_game = not stopped and (session.move_attempted or game_is_active(session.li, session.game.id))
+
+
+def _process_game_event(session: GameSession, upd: GameEventType | None) -> None:
+    """Process a single game event."""
+    u_type = upd.get("type", "ping") if upd else "ping"
+
+    if u_type == "chatLine":
+        _handle_chat_event(session, upd)  # type: ignore[arg-type]
+    elif u_type == "gameState":
+        _handle_game_state_event(session, upd)  # type: ignore[arg-type]
+    elif u_type == "ping" and should_exit_game(session.board, session.game, session.prior_game, session.li, session.is_correspondence):
+        session.stay_in_game = False
+
+
+def _init_game_session(
+    game: model.Game, engine: engine_wrapper.EngineWrapper, conversation: Conversation,
+    li: lichess.Lichess, config: Configuration, abort_time: datetime.timedelta
+) -> GameSession:
+    """Initialize a game session with all configuration."""
+    engine_cfg = config.engine
+    session = GameSession(
+        game=game, engine=engine, conversation=conversation,
+        li=li, config=config, engine_cfg=engine_cfg, abort_time=abort_time
+    )
+
+    # Initialize time settings
+    session.is_correspondence = game.speed == "correspondence"
+    correspondence_cfg = config.correspondence
+    session.correspondence_move_time = seconds(correspondence_cfg.move_time)
+    session.correspondence_disconnect_time = seconds(correspondence_cfg.disconnect_time)
+    session.disconnect_time = session.correspondence_disconnect_time if not game.state.get("moves") else seconds(0)
+
+    ponder_cfg = correspondence_cfg if session.is_correspondence else engine_cfg
+    session.can_ponder = ponder_cfg.uci_ponder or ponder_cfg.ponder
+    session.move_overhead = msec(config.move_overhead)
+    session.delay = msec(config.rate_limiting_delay)
+
+    # Initialize takebacks
+    session.takebacks_accepted = read_takeback_record(game)
+    session.max_takebacks_accepted = config.max_takebacks_accepted
+
+    # Initialize greetings
+    keyword_map: defaultdict[str, str] = defaultdict(str, me=game.me.name, opponent=game.opponent.name)
+    session.hello = get_greeting("hello", config.greeting, keyword_map)
+    session.goodbye = get_greeting("goodbye", config.greeting, keyword_map)
+    session.hello_spectators = get_greeting("hello_spectators", config.greeting, keyword_map)
+    session.goodbye_spectators = get_greeting("goodbye_spectators", config.greeting, keyword_map)
+
+    return session
+
+
+def _run_game_loop(session: GameSession, game_stream: Iterator[bytes], quit_after_all_games_finish: bool) -> None:
+    """Run the main game loop."""
+    while session.stay_in_game and (not stop.terminated or quit_after_all_games_finish) and not stop.force_quit:
+        session.move_attempted = False
+        try:
+            upd = next_update(game_stream)
+            _process_game_event(session, upd)
+        except (HTTPError, ReadTimeout, RemoteDisconnected, ChunkedEncodingError, RequestsConnectionError, StopIteration) as e:
+            _handle_connection_error(session, e)
+
+
+def _track_game_start() -> None:
+    """Track game start for statistics. Uses plugin hook from extra_game_handlers."""
+    try:
+        # Intentional import of private function - this is a plugin hook
+        from extra_game_handlers import _increment_game_count  # type: ignore[reportPrivateUsage]
+        _increment_game_count()
+    except Exception:
+        pass  # Don't fail game if stats tracking fails
+
+
 def play_game(li: lichess.Lichess,
               game_id: str,
               control_queue: CONTROL_QUEUE_TYPE,
@@ -668,14 +875,10 @@ def play_game(li: lichess.Lichess,
     thread_logging_configurer(logging_queue)
     logger = logging.getLogger(__name__)
 
-    response = li.get_game_stream(game_id)
-    lines = response.iter_lines()
-
-    # Initial response of stream will be the full game info. Store it.
-    initial_state = json.loads(next(lines).decode("utf-8"))
-    logger.debug(f"Initial state: {initial_state}")
     abort_time = seconds(config.abort_time)
-    game = model.Game(initial_state, user_profile["username"], li.baseUrl, abort_time)
+    game, lines = _setup_game_and_engine(li, game_id, config, user_profile, abort_time)
+    if game is None:
+        return
 
     with engine_wrapper.create_engine(config, game) as engine:
         engine.get_opponent_info(game)
@@ -683,88 +886,14 @@ def play_game(li: lichess.Lichess,
         conversation = Conversation(game, engine, li, __version__, challenge_queue)
 
         logger.info(f"+++ {game}")
+        _track_game_start()
 
-        is_correspondence = game.speed == "correspondence"
-        correspondence_cfg = config.correspondence
-        correspondence_move_time = seconds(correspondence_cfg.move_time)
-        correspondence_disconnect_time = seconds(correspondence_cfg.disconnect_time)
+        session = _init_game_session(game, engine, conversation, li, config, abort_time)
+        game_stream = itertools.chain([json.dumps(game.state).encode("utf-8")], lines) if lines else iter([json.dumps(game.state).encode("utf-8")])
+        _run_game_loop(session, game_stream, config.quit_after_all_games_finish)
 
-        engine_cfg = config.engine
-        ponder_cfg = correspondence_cfg if is_correspondence else engine_cfg
-        can_ponder = ponder_cfg.uci_ponder or ponder_cfg.ponder
-        move_overhead = msec(config.move_overhead)
-        delay = msec(config.rate_limiting_delay)
-
-        takebacks_accepted = read_takeback_record(game)
-        max_takebacks_accepted = config.max_takebacks_accepted
-
-        keyword_map: defaultdict[str, str] = defaultdict(str, me=game.me.name, opponent=game.opponent.name)
-        hello = get_greeting("hello", config.greeting, keyword_map)
-        goodbye = get_greeting("goodbye", config.greeting, keyword_map)
-        hello_spectators = get_greeting("hello_spectators", config.greeting, keyword_map)
-        goodbye_spectators = get_greeting("goodbye_spectators", config.greeting, keyword_map)
-
-        disconnect_time = correspondence_disconnect_time if not game.state.get("moves") else seconds(0)
-        prior_game = None
-        board = chess.Board()
-        game_stream = itertools.chain([json.dumps(game.state).encode("utf-8")], lines)
-        quit_after_all_games_finish = config.quit_after_all_games_finish
-        stay_in_game = True
-        while stay_in_game and (not stop.terminated or quit_after_all_games_finish) and not stop.force_quit:
-            move_attempted = False
-            try:
-                upd = next_update(game_stream)
-                u_type = upd["type"] if upd else "ping"
-                if u_type == "chatLine":
-                    conversation.react(ChatLine(upd))
-                elif u_type == "gameState":
-                    game.state = upd
-                    board = setup_board(game)
-                    takeback_field = game.state.get("btakeback") if game.is_white else game.state.get("wtakeback")
-
-                    if not is_game_over(game) and is_engine_move(game, prior_game, board):
-                        disconnect_time = correspondence_disconnect_time
-                        say_hello(conversation, hello, hello_spectators, board)
-                        setup_timer = Timer()
-                        print_move_number(board)
-                        move_attempted = True
-                        engine.play_move(board,
-                                         game,
-                                         li,
-                                         setup_timer,
-                                         move_overhead,
-                                         can_ponder,
-                                         is_correspondence,
-                                         correspondence_move_time,
-                                         engine_cfg,
-                                         fake_think_time(config, board, game))
-                        time.sleep(to_seconds(delay))
-                    elif is_game_over(game):
-                        tell_user_game_result(game, board)
-                        engine.send_game_result(game, board)
-                        conversation.send_message("player", goodbye)
-                        conversation.send_message("spectator", goodbye_spectators)
-                    elif (takeback_field
-                            and not bot_to_move(game, board)
-                            and li.accept_takeback(game.id, takebacks_accepted < max_takebacks_accepted)):
-                        takebacks_accepted += 1
-                        record_takeback(game, takebacks_accepted)
-                        engine.discard_last_move_commentary()
-
-                    wbtime = upd[engine_wrapper.wbtime(board)]
-                    wbinc = upd[engine_wrapper.wbinc(board)]
-                    terminate_time = msec(wbtime) + msec(wbinc) + seconds(60)
-                    game.ping(abort_time, terminate_time, disconnect_time)
-                    prior_game = copy.deepcopy(game)
-                elif u_type == "ping" and should_exit_game(board, game, prior_game, li, is_correspondence):
-                    stay_in_game = False
-            except (HTTPError, ReadTimeout, RemoteDisconnected, ChunkedEncodingError, RequestsConnectionError,
-                    StopIteration) as e:
-                stopped = isinstance(e, StopIteration)
-                stay_in_game = not stopped and (move_attempted or game_is_active(li, game.id))
-
-        pgn_record = try_get_pgn_game_record(li, config, game, board, engine)
-    final_queue_entries(control_queue, correspondence_queue, game, is_correspondence, pgn_record, pgn_queue)
+        pgn_record = try_get_pgn_game_record(li, config, game, session.board, engine)
+    final_queue_entries(control_queue, correspondence_queue, game, session.is_correspondence, pgn_record, pgn_queue)
     delete_takeback_record(game)
 
 
@@ -792,7 +921,7 @@ def delete_takeback_record(game: model.Game) -> None:
 
 def prune_takeback_records(all_games: list[GameType]) -> None:
     """Delete takeback records from games that have ended."""
-    active_game_ids = {game["gameId"] for game in all_games}
+    active_game_ids = {game.get("gameId", "") for game in all_games}
     takeback_file_template = takeback_record_file_name("*")
     prefix, suffix = takeback_file_template.split("*")
     for takeback_file_name in glob.glob(takeback_file_template):
@@ -842,7 +971,7 @@ def print_move_number(board: chess.Board) -> None:
 def next_update(lines: Iterator[bytes]) -> GameEventType:
     """Get the next game state."""
     binary_chunk = next(lines)
-    upd = cast(GameEventType, json.loads(binary_chunk.decode("utf-8"))) if binary_chunk else {}
+    upd: GameEventType = cast(GameEventType, json.loads(binary_chunk.decode("utf-8")) if binary_chunk else {})
     if upd:
         logger.debug(f"Game state: {upd}")
     return upd
@@ -857,10 +986,10 @@ def setup_board(game: model.Game) -> chess.Board:
         board = chess.Board(fen, chess960=model.is_chess_960(fen))
 
     else:
-        VariantBoard = find_variant(game.variant_name)
-        board = VariantBoard()
+        variant_board = find_variant(game.variant_name)
+        board = variant_board()
 
-    for move in game.state["moves"].split():
+    for move in game.state.get("moves", "").split():
         try:
             board.push_uci(move)
         except ValueError:
@@ -887,7 +1016,7 @@ def bot_to_move(game: model.Game, board: chess.Board) -> bool:
 
 def is_game_over(game: model.Game) -> bool:
     """Check whether the game is over."""
-    status = game.state["status"]
+    status = game.state.get("status", "started")
     return status != "started"
 
 
@@ -934,13 +1063,47 @@ def game_changed(current_game: model.Game, prior_game: model.Game | None) -> boo
     if prior_game is None:
         return True
 
-    current_game_moves_str = current_game.state["moves"]
-    prior_game_moves_str = prior_game.state["moves"]
+    current_game_moves_str = current_game.state.get("moves", "")
+    prior_game_moves_str = prior_game.state.get("moves", "")
     return current_game_moves_str != prior_game_moves_str
 
 
+def _record_result_safely(result: str) -> None:
+    """Record game result with error suppression. Uses plugin hook from extra_game_handlers."""
+    try:
+        # Intentional import of private function - this is a plugin hook
+        from extra_game_handlers import _record_game_result  # type: ignore[reportPrivateUsage]
+        _record_game_result(result)
+    except Exception:
+        pass
+
+
+def _log_draw_details(board: chess.Board) -> None:
+    """Log specific reason for draw."""
+    if board.is_fifty_moves():
+        logger.info("Game drawn by 50-move rule.")
+    elif board.is_repetition():
+        logger.info("Game drawn by threefold repetition.")
+    elif board.is_insufficient_material():
+        logger.info("Game drawn from insufficient material.")
+    elif board.is_stalemate():
+        logger.info("Game drawn by stalemate.")
+    else:
+        logger.info("Game drawn by agreement.")
+
+
+def _log_timeout_details(game: model.Game, winner: str | None, losing_name: str) -> None:
+    """Log timeout details."""
+    if winner:
+        logger.info(f"{losing_name} forfeited on time.")
+    else:
+        timeout_name = game.white.name if game.state.get("wtime") == 0 else game.black.name
+        other_name = game.white.name if timeout_name == game.black.name else game.black.name
+        logger.info(f"{timeout_name} ran out of time, but {other_name} did not have enough material to mate.")
+
+
 def tell_user_game_result(game: model.Game, board: chess.Board) -> None:
-    """Log the game result."""
+    """Log the game result and record statistics."""
     winner = game.state.get("winner")
     termination = game.state.get("status")
 
@@ -949,8 +1112,11 @@ def tell_user_game_result(game: model.Game, board: chess.Board) -> None:
 
     if winner is not None:
         logger.info(f"{winning_name} won!")
+        result = "win" if winning_name == game.me.name else "loss"
+        _record_result_safely(result)
     elif termination in [model.Termination.DRAW, model.Termination.TIMEOUT]:
         logger.info("Game ended in a draw.")
+        _record_result_safely("draw")
     else:
         logger.info("Game adjourned.")
 
@@ -961,20 +1127,9 @@ def tell_user_game_result(game: model.Game, board: chess.Board) -> None:
     if termination in simple_endings:
         logger.info(simple_endings[termination])
     elif termination == model.Termination.DRAW:
-        draw_results = [(board.is_fifty_moves(), "Game drawn by 50-move rule."),
-                        (board.is_repetition(), "Game drawn by threefold repetition."),
-                        (board.is_insufficient_material(), "Game drawn from insufficient material."),
-                        (board.is_stalemate(), "Game drawn by stalemate."),
-                        (True, "Game drawn by agreement.")]
-        messages = [draw_message for is_result, draw_message in draw_results if is_result]
-        logger.info(messages[0])
+        _log_draw_details(board)
     elif termination == model.Termination.TIMEOUT:
-        if winner:
-            logger.info(f"{losing_name} forfeited on time.")
-        else:
-            timeout_name = game.white.name if game.state.get("wtime") == 0 else game.black.name
-            other_name = game.white.name if timeout_name == game.black.name else game.black.name
-            logger.info(f"{timeout_name} ran out of time, but {other_name} did not have enough material to mate.")
+        _log_timeout_details(game, winner, losing_name)
     elif termination:
         logger.info(f"Game ended by {termination}")
 
@@ -995,6 +1150,25 @@ def try_get_pgn_game_record(li: lichess.Lichess, config: Configuration, game: mo
     except Exception:
         logger.exception("Error writing game record:")
         return ""
+
+
+def _process_move_node(current_node: chess.pgn.Game | chess.pgn.ChildNode,
+                       lichess_node: chess.pgn.Game | chess.pgn.ChildNode,
+                       commentary: InfoStrDict) -> tuple[chess.pgn.Game | chess.pgn.ChildNode, chess.pgn.Game | chess.pgn.ChildNode]:
+    """Process a single move node in PGN."""
+    next_lichess_node = lichess_node.next()
+    if next_lichess_node:
+        lichess_node = next_lichess_node
+        current_node.set_clock(lichess_node.clock())
+        if current_node.comment != lichess_node.comment:
+            current_node.comment = f"{current_node.comment} {lichess_node.comment}".strip()
+    
+    if current_node.parent and "pv" in commentary:
+        pv_node = current_node.parent.add_line(commentary["pv"])
+    else:
+        pv_node = current_node
+    pv_node.set_eval(commentary.get("score"), commentary.get("depth"))
+    return current_node, lichess_node
 
 
 def pgn_game_record(li: lichess.Lichess, config: Configuration, game: model.Game, board: chess.Board,
@@ -1033,21 +1207,10 @@ def pgn_game_record(li: lichess.Lichess, config: Configuration, game: model.Game
     lichess_node: chess.pgn.Game | chess.pgn.ChildNode = lichess_game_record.game()
     for index, move in enumerate(board.move_stack):
         next_node = current_node.next()
-        if next_node is None or next_node.move != move:
-            current_node = current_node.add_main_variation(move)
-        else:
-            current_node = next_node
-
-        next_lichess_node = lichess_node.next()
-        if next_lichess_node:
-            lichess_node = next_lichess_node
-            current_node.set_clock(lichess_node.clock())
-            if current_node.comment != lichess_node.comment:
-                current_node.comment = f"{current_node.comment} {lichess_node.comment}".strip()
-
+        current_node = next_node if next_node and next_node.move == move else current_node.add_main_variation(move)
+        
         commentary = engine.comment_for_board_index(index)
-        pv_node = current_node.parent.add_line(commentary["pv"]) if "pv" in commentary else current_node
-        pv_node.set_eval(commentary.get("score"), commentary.get("depth"))
+        current_node, lichess_node = _process_move_node(current_node, lichess_node, commentary)
 
     pgn_writer = chess.pgn.StringExporter()
     return game_record.accept(pgn_writer)
@@ -1135,15 +1298,20 @@ def save_pgn_record(event: EventType, config: Configuration, user_name: str) -> 
     :param config: The user's bot configuration.
     :param user_name: The bot's name.
     """
-    pgn = event["game"]["pgn"]
+    game_data = event.get("game", {})
+    pgn = game_data.get("pgn", "")
     pgn_headers = chess.pgn.read_headers(io.StringIO(pgn))
-    if not config.pgn_directory or pgn_headers is None:
+    game_id = game_data.get("id", "")
+    
+    if not config.pgn_directory:
         return
-
-    game_id = event["game"]["id"]
+    
+    if pgn_headers is None:
+        logger.error(f"Failed to write PGN file for game {game_id}: Could not fetch PGN from Lichess (empty or invalid PGN)")
+        return
     white_name = pgn_headers["White"]
     black_name = pgn_headers["Black"]
-    game_is_over = event["game"]["complete"]
+    game_is_over = game_data.get("complete", False)
 
     os.makedirs(config.pgn_directory, exist_ok=True)
     game_path = get_game_file_path(config, game_id, white_name, black_name, user_name, game_is_over)
@@ -1166,6 +1334,26 @@ def intro() -> str:
     .  //__\
     .  )___(   Play on Lichess with a bot
     """
+
+
+def log_config_summary(config: Configuration, config_file: str) -> None:
+    """Log the full configuration in YAML format."""
+    logger.info("=" * 60)
+    logger.info(f"Configuration: {config_file}")
+    logger.info("=" * 60)
+    
+    # Create a copy and mask the token
+    config_dict = config.config.copy()
+    if "token" in config_dict:
+        config_dict["token"] = "***MASKED***"
+    
+    # Print full config as YAML
+    config_yaml = yaml.dump(config_dict, sort_keys=False, default_flow_style=False)
+    for line in config_yaml.split("\n"):
+        if line.strip():
+            logger.info(line)
+    
+    logger.info("=" * 60)
 
 
 auto_log_directory = "lichess_bot_auto_logs"
@@ -1197,12 +1385,14 @@ def start_lichess_bot() -> Configuration:
     logger.info(intro(), extra={"highlighter": None})
 
     CONFIG = load_config(args.config or "./config.yml")
+    log_config_summary(CONFIG, args.config or "./config.yml")
     if not args.disable_auto_logging:
         with open(os.path.join(auto_log_directory, "config.log"), "w") as config_log:
             log_config(CONFIG.config, config_log.write)
     logger.info("Checking engine configuration ...")
     with engine_wrapper.create_engine(CONFIG):
-        pass
+        # Engine configuration check - context manager handles cleanup
+        logger.debug("Engine initialized successfully")
     logger.info("Engine configuration OK")
 
     max_retries = CONFIG.engine.online_moves.max_retries
@@ -1211,7 +1401,7 @@ def start_lichess_bot() -> Configuration:
     li = lichess.Lichess(CONFIG.token, CONFIG.url, __version__, logging_level, max_retries)
 
     user_profile = li.get_profile()
-    username = user_profile["username"]
+    username = user_profile.get("username", "Unknown")
     is_bot = user_profile.get("title") == "BOT"
     logger.info(f"Welcome {username}!")
 
@@ -1260,6 +1450,50 @@ def check_python_version() -> None:
             raise out_of_date_error
 
 
+def _log_network_error(error: RequestException, retry_count: int, max_retries: int) -> None:
+    """Log network error with appropriate message based on error type."""
+    error_msg = str(error)
+    if "Failed to resolve" in error_msg or "nodename nor servname" in error_msg:
+        logger.error(f"Network error (attempt {retry_count}/{max_retries}): Cannot resolve lichess.org - check your internet connection")
+    elif "Connection refused" in error_msg:
+        logger.error(f"Network error (attempt {retry_count}/{max_retries}): Connection refused - lichess.org may be down")
+    elif "timeout" in error_msg.lower():
+        logger.error(f"Network error (attempt {retry_count}/{max_retries}): Connection timeout - check your internet connection")
+    else:
+        logger.error(f"Network error (attempt {retry_count}/{max_retries}): {type(error).__name__}")
+        logger.debug("Full error details:", exc_info=True)
+
+
+def _handle_max_retries_reached(max_retries: int) -> None:
+    """Log error messages when maximum retry attempts are reached."""
+    logger.error(f"Maximum retry attempts ({max_retries}) reached. Stopping bot.")
+    logger.error("Please check your internet connection and DNS settings.")
+    logger.error("The bot will now exit gracefully.")
+
+
+def _calculate_retry_delay(base_delay: int, retry_count: int) -> int:
+    """Calculate exponential backoff delay with 120s cap."""
+    return min(base_delay * (3 ** (retry_count - 1)), 120)
+
+
+def _handle_network_error(error: RequestException, 
+                          retry_count: int, 
+                          config: Configuration | None) -> tuple[int, bool]:
+    """Handle network errors with retry logic. Returns (delay, should_break)."""
+    max_retries = config.network_restart_max_retries if config else 5
+    base_delay = config.network_restart_base_delay if config else 10
+    
+    _log_network_error(error, retry_count, max_retries)
+    
+    if retry_count >= max_retries:
+        _handle_max_retries_reached(max_retries)
+        return 0, True
+    
+    delay = _calculate_retry_delay(base_delay, retry_count)
+    logger.info(f"Will retry in {delay} seconds...")
+    return delay, False
+
+
 def start_program() -> None:
     """Start lichess-bot and restart when needed."""
     multiprocessing.set_start_method("spawn")
@@ -1273,24 +1507,13 @@ def start_program() -> None:
             try:
                 config = start_lichess_bot()
                 retry_count = 0  # Reset counter on successful start
-            except RequestException:
+            except RequestException as e:
                 retry_count += 1
+                delay, should_break = _handle_network_error(e, retry_count, config)
                 
-                # Use config values if available, otherwise use defaults
-                max_retries = config.network_restart_max_retries if config else 5
-                base_delay = config.network_restart_base_delay if config else 10
-                
-                logger.exception(f"Network error occurred (attempt {retry_count}/{max_retries}):")
-                
-                if retry_count >= max_retries:
-                    logger.error(f"Maximum retry attempts ({max_retries}) reached. Stopping bot.")
-                    logger.error("Please check your internet connection and DNS settings.")
-                    logger.error("The bot will now exit gracefully.")
+                if should_break:
                     break
                 
-                # Exponential backoff: 10s, 30s, 60s, 120s, 300s
-                delay = min(base_delay * (3 ** (retry_count - 1)), 300)
-                logger.info(f"Will retry in {delay} seconds...")
                 stop.restart = True
                 time.sleep(delay)
                 continue

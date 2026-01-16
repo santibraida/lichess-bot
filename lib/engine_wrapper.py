@@ -14,13 +14,14 @@ import random
 import math
 import contextlib
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from typing import Any
 from lib import model, lichess
 from lib.config import Configuration, change_value_to_list
 from lib.timer import Timer, msec, seconds, msec_str, sec_str, to_seconds
-from lib.lichess_types import (ReadableType, ChessDBMoveType, LichessEGTBMoveType, OPTIONS_GO_EGTB_TYPE, OPTIONS_TYPE,
+from lib.lichess_types import (ReadableType, LichessEGTBMoveType, OPTIONS_GO_EGTB_TYPE, OPTIONS_TYPE,
                        COMMANDS_TYPE, MOVE, InfoStrDict, InfoDictKeys, InfoDictValue, GO_COMMANDS_TYPE, EGTPATH_TYPE,
-                       ENGINE_INPUT_ARGS_TYPE, ENGINE_INPUT_KWARGS_TYPE)
+                       ENGINE_INPUT_ARGS_TYPE, ENGINE_INPUT_KWARGS_TYPE, LichessPvType, OnlineType, OnlineMoveType)
 from extra_game_handlers import game_specific_options
 from operator import itemgetter
 from typing import Any, Literal, cast
@@ -30,6 +31,10 @@ from types import TracebackType
 logger = logging.getLogger(__name__)
 
 out_of_online_opening_book_moves: Counter[str] = Counter()
+
+
+class GameEndingError(Exception):
+    """Raised when the game must end due to an error."""
 
 
 def create_engine(engine_config: Configuration, game: model.Game | None = None) -> EngineWrapper:
@@ -43,9 +48,9 @@ def create_engine(engine_config: Configuration, game: model.Game | None = None) 
     :return: An engine. Either UCI, XBoard, or Homemade.
     """
     cfg = engine_config.engine
-    engine_path = os.path.abspath(os.path.join(cfg.dir, cfg.name))
+    engine_path: str = os.path.abspath(os.path.join(cfg.dir, cfg.name))  # type: ignore[arg-type]
     engine_type = cfg.protocol
-    commands = []
+    commands: list[str] = []
     if cfg.interpreter:
         commands.append(cfg.interpreter)
         commands.extend(cfg.interpreter_options)
@@ -56,19 +61,19 @@ def create_engine(engine_config: Configuration, game: model.Game | None = None) 
 
     stderr = None if cfg.silence_stderr else subprocess.DEVNULL
 
-    Engine: type[UCIEngine | XBoardEngine | MinimalEngine]
+    engine: type[UCIEngine | XBoardEngine | MinimalEngine]
     if engine_type == "xboard":
-        Engine = XBoardEngine
+        engine = XBoardEngine
     elif engine_type == "uci":
-        Engine = UCIEngine
+        engine = UCIEngine
     elif engine_type == "homemade":
-        Engine = get_homemade_engine(cfg.name)
+        engine = get_homemade_engine(cfg.name)
     else:
         raise ValueError(
             f"    Invalid engine type: {engine_type}. Expected xboard, uci, or homemade.")
     options = remove_managed_options(cfg.lookup(f"{engine_type}_options") or Configuration({}))
     logger.debug(f"Starting engine: {commands}")
-    return Engine(commands, options, stderr, cfg.draw_or_resign, game, cfg.debug,
+    return engine(commands, options, stderr, cfg.draw_or_resign, game, cfg.debug,
                   cwd=cfg.working_dir)
 
 
@@ -129,6 +134,107 @@ class EngineWrapper:
             self.quit()
         self.engine.__exit__(exc_type, exc_value, traceback)
 
+    def _get_external_move(self,
+                           board: chess.Board,
+                           game: model.Game,
+                           li: lichess.Lichess,
+                           engine_cfg: Configuration) -> MOVE:
+        """Try to get a move from book, EGTB, or online sources."""
+        polyglot_cfg = engine_cfg.polyglot
+        online_moves_cfg = engine_cfg.online_moves
+        draw_or_resign_cfg = engine_cfg.draw_or_resign
+        lichess_bot_tbs = engine_cfg.lichess_bot_tbs
+
+        best_move: MOVE = get_book_move(board, game, polyglot_cfg)
+        
+        # ANTI-REPETITION: Reject book move if it causes repetition
+        if not validate_move_no_repetition(board, best_move.move, "book"):
+            best_move = chess.engine.PlayResult(None, None)
+
+        if best_move.move is None:
+            best_move = get_egtb_move(board, game, lichess_bot_tbs, draw_or_resign_cfg)
+
+        if not isinstance(best_move, list) and best_move.move is None:
+            best_move = get_online_move(li, board, game, online_moves_cfg, draw_or_resign_cfg)
+            
+            # ANTI-REPETITION: Reject online move if it causes repetition
+            if not isinstance(best_move, list) and best_move.move:
+                if not validate_move_no_repetition(board, best_move.move, "online"):
+                    best_move = chess.engine.PlayResult(None, None)
+
+        return best_move
+
+    def _handle_engine_error(self,
+                             error: chess.engine.EngineError,
+                             board: chess.Board,
+                             game: model.Game,
+                             li: lichess.Lichess) -> None:
+        """Handle engine errors by logging and ending the game, then re-raising."""
+        bad_move_types = (chess.IllegalMoveError, chess.InvalidMoveError)
+        if not any(isinstance(e, bad_move_types) for e in error.args):
+            error_msg = str(error)
+            if "does not support UCI_Variant" in error_msg or "UCI_Variant" in error_msg:
+                logger.error(f"Engine does not support this variant ({board.uci_variant}). Ending game.")
+                logger.error(error)
+                game_ender = li.abort if game.is_abortable() else li.resign
+                game_ender(game.id)
+                raise GameEndingError("Engine does not support variant") from error
+            raise error
+        logger.error("Ending game due to bot attempting an illegal move.")
+        logger.error(error)
+        game_ender = li.abort if game.is_abortable() else li.resign
+        game_ender(game.id)
+        raise GameEndingError("Illegal move attempted") from error
+
+    def _search_for_move(self,
+                         board: chess.Board,
+                         game: model.Game,
+                         li: lichess.Lichess,
+                         setup_timer: Timer,
+                         move_overhead: datetime.timedelta,
+                         can_ponder: bool,
+                         is_correspondence: bool,
+                         correspondence_move_time: datetime.timedelta,
+                         best_move: MOVE) -> MOVE | None:
+        """Search for a move using the engine."""
+        draw_offered = check_for_draw_offer(game)
+        time_limit, can_ponder = move_time(board, game, can_ponder, setup_timer, move_overhead,
+                                           is_correspondence, correspondence_move_time)
+
+        # ANTI-REPETITION: Filter out moves that cause repetition
+        non_repeating_moves = get_non_repeating_moves(board)
+        if non_repeating_moves:
+            best_move = non_repeating_moves if isinstance(best_move, list) else best_move
+            logger.info("Restricting engine to non-repeating moves to avoid threefold repetition")
+
+        try:
+            return self.search(board, time_limit, can_ponder, draw_offered, best_move)
+        except chess.engine.EngineError as error:
+            self._handle_engine_error(error, board, game, li)
+            # If _handle_engine_error returns (doesn't raise), re-raise the original error
+            raise
+        except GameEndingError:
+            return None
+
+    def _finalize_move(self,
+                       best_move: chess.engine.PlayResult,
+                       board: chess.Board,
+                       game: model.Game,
+                       li: lichess.Lichess,
+                       setup_timer: Timer,
+                       min_time: datetime.timedelta) -> None:
+        """Finalize and send the move."""
+        elapsed = setup_timer.time_since_reset()
+        if elapsed < min_time:
+            time.sleep(to_seconds(min_time - elapsed))
+
+        self.add_comment(best_move, board)
+        self.print_stats()
+        if best_move.resigned and len(board.move_stack) >= 2:
+            li.resign(game.id)
+        else:
+            li.make_move(game.id, best_move)
+
     def play_move(self,
                   board: chess.Board,
                   game: model.Game,
@@ -146,74 +252,26 @@ class EngineWrapper:
         :param board: The current position.
         :param game: The game that the bot is playing.
         :param li: Provides communication with lichess.org.
-        :param start_time: The time that the bot received the move.
+        :param setup_timer: Timer for tracking move setup time.
         :param move_overhead: The time it takes to communicate between the engine and lichess.org.
         :param can_ponder: Whether the engine is allowed to ponder.
         :param is_correspondence: Whether this is a correspondence or unlimited game.
         :param correspondence_move_time: The time the engine will think if `is_correspondence` is true.
         :param engine_cfg: Options for external moves (e.g. from an opening book), and for engine resignation and draw offers.
         :param min_time: Minimum time to spend, in seconds.
-        :return: The move to play.
         """
-        polyglot_cfg = engine_cfg.polyglot
-        online_moves_cfg = engine_cfg.online_moves
-        draw_or_resign_cfg = engine_cfg.draw_or_resign
-        lichess_bot_tbs = engine_cfg.lichess_bot_tbs
-
-        best_move: MOVE
-        best_move = get_book_move(board, game, polyglot_cfg)
-
-        if best_move.move is None:
-            best_move = get_egtb_move(board,
-                                      game,
-                                      lichess_bot_tbs,
-                                      draw_or_resign_cfg)
-
-        if not isinstance(best_move, list) and best_move.move is None:
-            best_move = get_online_move(li,
-                                        board,
-                                        game,
-                                        online_moves_cfg,
-                                        draw_or_resign_cfg)
+        best_move = self._get_external_move(board, game, li, engine_cfg)
 
         if isinstance(best_move, list) or best_move.move is None:
-            draw_offered = check_for_draw_offer(game)
-
-            time_limit, can_ponder = move_time(board, game, can_ponder,
-                                               setup_timer, move_overhead,
-                                               is_correspondence, correspondence_move_time)
-
-            try:
-                best_move = self.search(board, time_limit, can_ponder, draw_offered, best_move)
-            except chess.engine.EngineError as error:
-                BadMove = (chess.IllegalMoveError, chess.InvalidMoveError)
-                if not any(isinstance(e, BadMove) for e in error.args):
-                    # Check if it's a variant support error
-                    error_msg = str(error)
-                    if "does not support UCI_Variant" in error_msg or "UCI_Variant" in error_msg:
-                        logger.error(f"Engine does not support this variant ({board.uci_variant}). Ending game.")
-                        logger.error(error)
-                        game_ender = li.abort if game.is_abortable() else li.resign
-                        game_ender(game.id)
-                        return
-                    raise
-                logger.error("Ending game due to bot attempting an illegal move.")
-                logger.error(error)
-                game_ender = li.abort if game.is_abortable() else li.resign
-                game_ender(game.id)
+            search_result = self._search_for_move(board, game, li, setup_timer, move_overhead,
+                                                   can_ponder, is_correspondence,
+                                                   correspondence_move_time, best_move)
+            if search_result is None:
                 return
+            best_move = search_result
 
-        # Heed min_time
-        elapsed = setup_timer.time_since_reset()
-        if elapsed < min_time:
-            time.sleep(to_seconds(min_time - elapsed))
-
-        self.add_comment(best_move, board)
-        self.print_stats()
-        if best_move.resigned and len(board.move_stack) >= 2:
-            li.resign(game.id)
-        else:
-            li.make_move(game.id, best_move)
+        # At this point best_move is guaranteed to be a PlayResult with a valid move
+        self._finalize_move(cast(chess.engine.PlayResult, best_move), board, game, li, setup_timer, min_time)
 
     def add_go_commands(self, time_limit: chess.engine.Limit) -> chess.engine.Limit:
         """Add extra commands to send to the engine. For example, to search for 1000 nodes or up to depth 10."""
@@ -276,6 +334,7 @@ class EngineWrapper:
                                   ponder=ponder,
                                   draw_offered=draw_offered,
                                   root_moves=root_moves if isinstance(root_moves, list) else None)
+        
         # Use null_score to have no effect on draw/resign decisions
         null_score = chess.engine.PovScore(chess.engine.Mate(1), board.turn)
         self.scores.append(result.info.get("score", null_score))
@@ -319,11 +378,11 @@ class EngineWrapper:
         if self.comment_start_index < 0:
             self.comment_start_index = len(board.move_stack)
         move_info = cast(InfoStrDict, dict(move.info.copy() if move.info else {}))
-        if "pv" in move_info:
+        if "pv" in move_info and move.info and "pv" in move.info:
             move_info["ponderpv"] = board.variation_san(move.info["pv"])
-        if "refutation" in move_info:
+        if "refutation" in move_info and move.info and "refutation" in move.info:
             move_info["refutation"] = board.variation_san(move.info["refutation"])
-        if "currmove" in move_info:
+        if "currmove" in move_info and move.info and "currmove" in move.info:
             move_info["currmove"] = board.san(move.info["currmove"])
         self.move_commentary.append(move_info)
 
@@ -385,7 +444,40 @@ class EngineWrapper:
             return str(x)
 
         func = cast(Callable[[InfoDictValue], str], readable.get(stat, identity))
-        return str(func(info[stat]))
+        return str(func(info.get(stat, "")))
+
+    def _truncate_pv_for_chat(self, info: InfoStrDict, stats: list[str]) -> None:
+        """Truncate PV to fit within chat message length limit."""
+        bot_stats = [f"{stat}: {self.to_readable_value(cast(InfoDictKeys, stat), info)}"
+                     for stat in stats if stat in info and stat != "FormattedPv"]
+        len_bot_stats = len(", ".join(bot_stats)) + PONDERPV_CHARACTERS
+        ponder_pv = info.get("FormattedPv", "").split()
+        try:
+            while len(" ".join(ponder_pv)) + len_bot_stats > lichess.MAX_CHAT_MESSAGE_LEN:
+                ponder_pv.pop()
+            if ponder_pv[-1].endswith("."):
+                ponder_pv.pop()
+            info["FormattedPv"] = " ".join(ponder_pv)
+        except IndexError:
+            pass
+        if not info.get("FormattedPv"):
+            info.pop("FormattedPv")
+
+    def _prepare_readable_info(self, info: InfoStrDict) -> InfoStrDict:
+        """Convert info keys and values to readable format."""
+        def to_readable_item(stat: InfoDictKeys, value: InfoDictValue) -> tuple[InfoDictKeys, InfoDictValue]:
+            readable = {"wdl": "winrate", "ponderpv": "PV", "nps": "speed", "score": "evaluation", "time": "movetime"}
+            stat = cast(InfoDictKeys, readable.get(stat, stat))
+            if stat == "string" and isinstance(value, str) and value.startswith("lichess-bot-source:"):
+                stat = "Source"
+                value = value.split(":", 1)[1]
+            return cast(InfoDictKeys, stat.title()), value
+
+        readable_info = cast(InfoStrDict, dict(to_readable_item(cast(InfoDictKeys, key), cast(InfoDictValue, value))
+                                               for (key, value) in info.items()))
+        if "Source" not in readable_info:
+            readable_info["Source"] = "Engine"
+        return readable_info
 
     def get_stats(self, for_chat: bool = False) -> list[str]:
         """
@@ -395,36 +487,13 @@ class EngineWrapper:
         """
         can_index = self.move_commentary and self.move_commentary[-1]
         info: InfoStrDict = self.move_commentary[-1].copy() if can_index else {}
-
-        def to_readable_item(stat: InfoDictKeys, value: InfoDictValue) -> tuple[InfoDictKeys, InfoDictValue]:
-            readable = {"wdl": "winrate", "ponderpv": "PV", "nps": "speed", "score": "evaluation", "time": "movetime"}
-            stat = cast(InfoDictKeys, readable.get(stat, stat))
-            if stat == "string" and isinstance(value, str) and value.startswith("lichess-bot-source:"):
-                stat = "Source"
-                value = value.split(":", 1)[1]
-            return cast(InfoDictKeys, stat.title()), value
-
-        info = cast(InfoStrDict, dict(to_readable_item(cast(InfoDictKeys, key), cast(InfoDictValue, value))
-                                      for (key, value) in info.items()))
-        if "Source" not in info:
-            info["Source"] = "Engine"
-
-        stats = ["Source", "Evaluation", "Winrate", "Depth", "Nodes", "Speed", "Pv"]
-        if for_chat and "Pv" in info:
-            bot_stats = [f"{stat}: {self.to_readable_value(cast(InfoDictKeys, stat), info)}"
-                         for stat in stats if stat in info and stat != "Pv"]
-            len_bot_stats = len(", ".join(bot_stats)) + PONDERPV_CHARACTERS
-            ponder_pv = info["Pv"].split()
-            try:
-                while len(" ".join(ponder_pv)) + len_bot_stats > lichess.MAX_CHAT_MESSAGE_LEN:
-                    ponder_pv.pop()
-                if ponder_pv[-1].endswith("."):
-                    ponder_pv.pop()
-                info["Pv"] = " ".join(ponder_pv)
-            except IndexError:
-                pass
-            if not info["Pv"]:
-                info.pop("Pv")
+        
+        info = self._prepare_readable_info(info)
+        stats = ["Source", "Evaluation", "Winrate", "Depth", "Nodes", "Speed", "FormattedPv"]
+        
+        if for_chat and "FormattedPv" in info:
+            self._truncate_pv_for_chat(info, stats)
+        
         return [f"{stat}: {self.to_readable_value(cast(InfoDictKeys, stat), info)}" for stat in stats if stat in info]
 
     def get_opponent_info(self, game: model.Game) -> None:
@@ -694,7 +763,7 @@ def single_move_time(board: chess.Board, game: model.Game, search_time: datetime
     """
     pre_move_time = setup_timer.time_since_reset()
     overhead = pre_move_time + move_overhead
-    clock_time = max(msec(1), msec(game.state[wbtime(board)]) - overhead)
+    clock_time = max(msec(1), msec(game.state.get(wbtime(board), 0)) - overhead)
     search_time = min(search_time, clock_time)
     logger.info(f"Searching for time {sec_str(search_time)} seconds for game {game.id}")
     return chess.engine.Limit(time=to_seconds(search_time), clock_id="correspondence")
@@ -707,8 +776,30 @@ def first_move_time(game: model.Game) -> chess.engine.Limit:
     :param game: The game that the bot is playing.
     :return: The time to choose the first move.
     """
-    # Need to hardcode first movetime since Lichess has 30 sec limit.
-    search_time = seconds(10)
+    # Scale first move time based on time control
+    # Lichess has 30 sec limit for first move, but we want to be conservative
+    initial_time_ms = game.state.get("wtime", 60000)  # Default to 1 minute if unknown
+    increment_ms = game.state.get("winc", 0)  # Get increment
+    
+    # For bullet/blitz: use less time (5-8% of initial)
+    # For rapid/classical: can use more (up to 10%)
+    # Also factor in increment - if we have good increment, we can think longer
+    if initial_time_ms <= 60000:  # Bullet (1 min or less)
+        time_fraction = 0.05
+        max_time = 3.0
+    elif initial_time_ms <= 300000:  # Blitz (up to 5 min)
+        time_fraction = 0.08
+        max_time = 8.0
+    else:  # Rapid/Classical
+        time_fraction = 0.10
+        max_time = 15.0
+    
+    # Add increment bonus (use up to 50% of first increment for first move)
+    increment_bonus = increment_ms / 2000  # Convert to seconds and halve it
+    base_time = initial_time_ms * time_fraction / 1000
+    first_move_seconds = max(1.0, min(max_time, base_time + increment_bonus))
+    
+    search_time = seconds(first_move_seconds)
     logger.info(f"Searching for time {sec_str(search_time)} seconds for game {game.id}")
     return chess.engine.Limit(time=to_seconds(search_time), clock_id="first move")
 
@@ -728,20 +819,108 @@ def game_clock_time(board: chess.Board,
     """
     pre_move_time = setup_timer.time_since_reset()
     overhead = pre_move_time + move_overhead
-    times = {"wtime": msec(game.state["wtime"]), "btime": msec(game.state["btime"])}
+    times = {"wtime": msec(game.state.get("wtime", 0)), "btime": msec(game.state.get("btime", 0))}
     side = wbtime(board)
     times[side] = max(msec(1), times[side] - overhead)
     logger.info(f"Searching for wtime {msec_str(times['wtime'])} btime {msec_str(times['btime'])} for game {game.id}")
     return chess.engine.Limit(white_clock=to_seconds(times["wtime"]),
                               black_clock=to_seconds(times["btime"]),
-                              white_inc=to_seconds(msec(game.state["winc"])),
-                              black_inc=to_seconds(msec(game.state["binc"])),
+                              white_inc=to_seconds(msec(game.state.get("winc", 0))),
+                              black_inc=to_seconds(msec(game.state.get("binc", 0))),
                               clock_id="real time")
 
 
 def check_for_draw_offer(game: model.Game) -> bool:
     """Check if the bot was offered a draw."""
     return bool(game.state.get(f"{game.opponent_color[0]}draw"))
+
+
+def validate_move_no_repetition(board: chess.Board, move: chess.Move | None, move_source: str) -> bool:
+    """
+    Check if a move causes repetition. Returns True if move is valid (no repetition).
+    
+    :param board: Current board position
+    :param move: Move to validate
+    :param move_source: Name of source (for logging) like "book" or "online"
+    :return: True if move is valid, False if it causes repetition
+    """
+    if not move or not board.is_repetition(2):
+        return True  # No move to check or position not yet repeated twice
+    
+    board.push(move)
+    causes_repetition = board.is_repetition(2)
+    board.pop()
+    
+    if causes_repetition:
+        logger.info(f"Rejecting {move_source} move {move} - causes repetition")
+        return False
+    return True
+
+
+def get_non_repeating_moves(board: chess.Board) -> list[chess.Move] | None:
+    """
+    Get list of legal moves that don't cause a repetition.
+    
+    Returns None if all moves cause repetition (forced draw).
+    Returns list of non-repeating moves otherwise.
+    
+    Checks for positions that have occurred twice - preventing threefold repetition.
+    """
+    # Check if we're in danger of repetition (position seen twice already)
+    # Use is_repetition(2) which returns True if position occurred 2+ times
+    check_repetition = board.is_repetition(2)
+    
+    if not check_repetition:
+        # Position has not repeated twice yet - no filtering needed
+        return None
+    
+    logger.info("Position has occurred twice - filtering moves to avoid threefold repetition...")
+    non_repeating_moves: list[chess.Move] = []
+    all_moves = list(board.legal_moves)
+    
+    for move in all_moves:
+        board.push(move)
+        # Block any move that would cause threefold repetition
+        causes_repetition = board.is_repetition(2)
+        board.pop()
+        
+        if not causes_repetition:
+            non_repeating_moves.append(move)
+    
+    if non_repeating_moves:
+        logger.info(f"Filtered repetitions: {len(non_repeating_moves)}/{len(all_moves)} moves avoid repetition")
+        return non_repeating_moves
+    else:
+        logger.warning("All legal moves lead to repetition - accepting forced draw")
+        return None
+
+
+def _calculate_weight_scalar(normalization: str, weights: list[int]) -> float:
+    """Calculate the normalization scalar for polyglot book weights."""
+    if normalization == "sum" and weights:
+        return sum(weights)
+    elif normalization == "max" and weights:
+        return max(weights)
+    else:
+        return 100.0
+
+
+def _select_book_move(reader: chess.polyglot.MemoryMappedReader,
+                      board: chess.Board,
+                      selection: str,
+                      min_weight: float) -> chess.Move | None:
+    """Select a move from the opening book based on selection strategy."""
+    try:
+        if selection == "weighted_random":
+            return reader.weighted_choice(board).move
+        elif selection == "uniform_random":
+            return reader.choice(board, minimum_weight=int(min_weight)).move
+        elif selection == "best_move":
+            return reader.find(board, minimum_weight=int(min_weight)).move
+    except IndexError:
+        # python-chess raises "IndexError" if no entries found.
+        return None
+    return None
 
 
 def get_book_move(board: chess.Board, game: model.Game,
@@ -763,28 +942,14 @@ def get_book_move(board: chess.Board, game: model.Game,
 
     for book in books:
         with chess.polyglot.open_reader(book) as reader:
-            try:
-                selection = polyglot_cfg.selection
-                min_weight = polyglot_cfg.min_weight
-                normalization = polyglot_cfg.normalization
-                weights = [entry.weight for entry in reader.find_all(board)]
-                scalar = (sum(weights) if normalization == "sum" and weights else
-                          max(weights) if normalization == "max" and weights else 100)
-                min_weight = min_weight * scalar / 100
+            weights = [entry.weight for entry in reader.find_all(board)]
+            scalar = _calculate_weight_scalar(polyglot_cfg.normalization, weights)
+            min_weight = polyglot_cfg.min_weight * scalar / 100
+            move = _select_book_move(reader, board, polyglot_cfg.selection, min_weight)
 
-                if selection == "weighted_random":
-                    move = reader.weighted_choice(board).move
-                elif selection == "uniform_random":
-                    move = reader.choice(board, minimum_weight=min_weight).move
-                elif selection == "best_move":
-                    move = reader.find(board, minimum_weight=min_weight).move
-            except IndexError:
-                # python-chess raises "IndexError" if no entries found.
-                move = None
-
-        if move is not None:
-            logger.info(f"Got move {move} from book {book} for game {game.id}")
-            return chess.engine.PlayResult(move, None, {"string": "lichess-bot-source:Opening Book"})
+            if move is not None:
+                logger.info(f"Got move {move} from book {book} for game {game.id}")
+                return chess.engine.PlayResult(move, None, {"string": "lichess-bot-source:Opening Book"})
 
     return no_book_move
 
@@ -841,61 +1006,124 @@ def get_online_move(li: lichess.Lichess, board: chess.Board, game: model.Game, o
     return chess.engine.PlayResult(None, None)
 
 
+def _parse_chessdb_best_move(data: OnlineType, board: chess.Board, game: model.Game,
+                             min_depth: int) -> tuple[str | None, chess.engine.InfoDict]:
+    """Parse ChessDB response for 'best' quality move."""
+    depth = data.get("depth", 0)
+    if depth < min_depth:
+        return None, {}
+    
+    score = data.get("score", 0)
+    pv = data.get("pv", [])
+    if not pv:
+        return None, {}
+    
+    move = pv[0]
+    comment: chess.engine.InfoDict = {
+        "score": chess.engine.PovScore(chess.engine.Cp(score), board.turn),
+        "depth": depth,
+        "pv": list(map(chess.Move.from_uci, pv)),
+        "string": "lichess-bot-source:ChessDB"
+    }
+    logger.info(f"Got move {move} from chessdb.cn (depth: {depth}, score: {score}) for game {game.id}")
+    return move, comment
+
+
+def _parse_chessdb_move(data: OnlineType, game: model.Game) -> tuple[str | None, chess.engine.InfoDict]:
+    """Parse ChessDB response for 'good' or 'all' quality move."""
+    move = data.get("move")
+    if move:
+        logger.info(f"Got move {move} from chessdb.cn for game {game.id}")
+        return move, {}
+    return None, {}
+
+
 def get_chessdb_move(li: lichess.Lichess, board: chess.Board, game: model.Game,
                      chessdb_cfg: Configuration) -> tuple[str | None, chess.engine.InfoDict]:
     """Get a move from chessdb.cn's opening book."""
     use_chessdb = chessdb_cfg.enabled
-    time_left = msec(game.state[wbtime(board)])
+    time_left = msec(game.state.get(wbtime(board), 0))
     min_time = seconds(chessdb_cfg.min_time)
     max_time = seconds(chessdb_cfg.max_time)
     if not use_chessdb or time_left < min_time or game.clock_initial > max_time or board.uci_variant != "chess":
         return None, {}
 
-    move = None
-    comment: chess.engine.InfoDict = {}
     site = "https://www.chessdb.cn/cdb.php"
     quality = chessdb_cfg.move_quality
-    action = {"best": "querypv",
-              "good": "querybest",
-              "all": "query"}
+    action = {"best": "querypv", "good": "querybest", "all": "query"}
+    
     with contextlib.suppress(Exception):
         params: dict[str, str | int] = {"action": action[quality], "board": board.fen(), "json": 1}
         data = li.online_book_get(site, params=params)
-        if data["status"] == "ok":
+        if data.get("status") == "ok":
             if quality == "best":
-                depth = data["depth"]
-                if depth >= chessdb_cfg.min_depth:
-                    score = data["score"]
-                    move = data["pv"][0]
-                    comment["score"] = chess.engine.PovScore(chess.engine.Cp(score), board.turn)
-                    comment["depth"] = data["depth"]
-                    comment["pv"] = list(map(chess.Move.from_uci, data["pv"]))
-                    comment["string"] = "lichess-bot-source:ChessDB"
-                    logger.info(f"Got move {move} from chessdb.cn (depth: {depth}, score: {score}) for game {game.id}")
+                return _parse_chessdb_best_move(data, board, game, chessdb_cfg.min_depth)
             else:
-                move = data["move"]
-                logger.info(f"Got move {move} from chessdb.cn for game {game.id}")
+                return _parse_chessdb_move(data, game)
+    
+    return None, {}
 
+
+def _filter_cloud_pvs_by_score(pvs_list: list[LichessPvType], best_eval: int, max_difference: int, side: str) -> list[LichessPvType]:
+    """Filter PVs list based on score difference from best evaluation."""
+    if side == "wtime":
+        return list(filter(lambda pv: pv.get("cp", 0) >= best_eval - max_difference, pvs_list))
+    else:
+        return list(filter(lambda pv: pv.get("cp", 0) <= best_eval + max_difference, pvs_list))
+
+
+def _parse_lichess_cloud_pv(pv: LichessPvType,
+                            side: str,
+                            board: chess.Board,
+                            depth: int,
+                            knodes: int,
+                            game: model.Game) -> tuple[str | None, chess.engine.InfoDict]:
+    """Parse a PV from Lichess cloud analysis response."""
+    moves = pv.get("moves", "")
+    if not moves:
+        return None, {}
+    
+    move = moves.split()[0]
+    score = pv.get("cp", 0) if side == "wtime" else -pv.get("cp", 0)
+    comment: chess.engine.InfoDict = {
+        "score": chess.engine.PovScore(chess.engine.Cp(score), board.turn),
+        "depth": depth,
+        "nodes": knodes * 1000,
+        "pv": list(map(chess.Move.from_uci, moves.split())),
+        "string": "lichess-bot-source:Lichess Cloud Analysis"
+    }
+    logger.info(f"Got move {move} from lichess cloud analysis (depth: {depth}, score: {score}, knodes: {knodes})"
+                f" for game {game.id}")
     return move, comment
+
+
+def _select_cloud_pv(pvs_list: list[LichessPvType],
+                     quality: str,
+                     side: str,
+                     max_difference: int) -> LichessPvType:
+    """Select a PV from the list based on quality setting."""
+    if quality == "best":
+        return pvs_list[0]
+    else:
+        best_eval = pvs_list[0].get("cp", 0)
+        filtered_pvs = _filter_cloud_pvs_by_score(pvs_list, best_eval, max_difference, side)
+        return random.choice(filtered_pvs)
 
 
 def get_lichess_cloud_move(li: lichess.Lichess, board: chess.Board, game: model.Game,
                            lichess_cloud_cfg: Configuration) -> tuple[str | None, chess.engine.InfoDict]:
     """Get a move from the lichess's cloud analysis."""
     side = wbtime(board)
-    time_left = msec(game.state[side])
+    time_left = msec(game.state.get(side, 0))
     min_time = seconds(lichess_cloud_cfg.min_time)
     max_time = seconds(lichess_cloud_cfg.max_time)
     use_lichess_cloud = lichess_cloud_cfg.enabled
     if not use_lichess_cloud or time_left < min_time or game.clock_initial > max_time:
         return None, {}
 
-    move = None
-    comment: chess.engine.InfoDict = {}
-
     quality = lichess_cloud_cfg.move_quality
     multipv = 1 if quality == "best" else 5
-    variant = "standard" if board.uci_variant == "chess" else str(board.uci_variant)  # `str` is there only for mypy.
+    variant = "standard" if board.uci_variant == "chess" else str(board.uci_variant)
 
     with contextlib.suppress(Exception):
         data = li.online_book_get("https://lichess.org/api/cloud-eval",
@@ -903,33 +1131,83 @@ def get_lichess_cloud_move(li: lichess.Lichess, board: chess.Board, game: model.
                                           "multiPv": multipv,
                                           "variant": variant})
         if "error" not in data:
-            depth = data["depth"]
-            knodes = data["knodes"]
+            depth = data.get("depth", 0)
+            knodes = data.get("knodes", 0)
             min_depth = lichess_cloud_cfg.min_depth
             min_knodes = lichess_cloud_cfg.min_knodes
             if depth >= min_depth and knodes >= min_knodes:
-                if quality == "best":
-                    pv = data["pvs"][0]
-                else:
-                    best_eval = data["pvs"][0]["cp"]
-                    pvs = data["pvs"]
-                    max_difference = lichess_cloud_cfg.max_score_difference
-                    if side == "wtime":
-                        pvs = list(filter(lambda pv: pv["cp"] >= best_eval - max_difference, pvs))
-                    else:
-                        pvs = list(filter(lambda pv: pv["cp"] <= best_eval + max_difference, pvs))
-                    pv = random.choice(pvs)
-                move = pv["moves"].split()[0]
-                score = pv["cp"] if side == "wtime" else -pv["cp"]
-                comment["score"] = chess.engine.PovScore(chess.engine.Cp(score), board.turn)
-                comment["depth"] = data["depth"]
-                comment["nodes"] = data["knodes"] * 1000
-                comment["pv"] = list(map(chess.Move.from_uci, pv["moves"].split()))
-                comment["string"] = "lichess-bot-source:Lichess Cloud Analysis"
-                logger.info(f"Got move {move} from lichess cloud analysis (depth: {depth}, score: {score}, knodes: {knodes})"
-                            f" for game {game.id}")
+                pvs_list = data.get("pvs", [])
+                if pvs_list:
+                    pv = _select_cloud_pv(pvs_list, quality, side, lichess_cloud_cfg.max_score_difference)
+                    return _parse_lichess_cloud_pv(pv, side, board, depth, knodes, game)
 
-    return move, comment
+    return None, {}
+
+
+def _get_opening_explorer_params(source: str,
+                                 board: chess.Board,
+                                 opening_explorer_cfg: Configuration,
+                                 game: model.Game,
+                                 side: str,
+                                 variant: str) -> tuple[dict[str, str | int], str, str]:
+    """Get parameters and URL for opening explorer API based on source."""
+    params: dict[str, str | int]
+    comment_source: str
+    
+    if source == "masters":
+        params = {"fen": board.fen(), "moves": 100}
+        url = "https://explorer.lichess.ovh/masters"
+        comment_source = "lichess-bot-source:Lichess Opening Explorer (Masters)"
+    elif source == "player":
+        player = opening_explorer_cfg.player_name
+        if not player:
+            player = game.username
+        params = {"player": player, "fen": board.fen(), "moves": 100, "variant": variant,
+                  "recentGames": 0, "color": "white" if side == "wtime" else "black"}
+        url = "https://explorer.lichess.ovh/player"
+        comment_source = "lichess-bot-source:Lichess Opening Explorer (Player)"
+    else:
+        params = {"fen": board.fen(), "moves": 100, "variant": variant, "topGames": 0, "recentGames": 0}
+        url = "https://explorer.lichess.ovh/lichess"
+        comment_source = "lichess-bot-source:Lichess Opening Explorer (Lichess)"
+    
+    return params, url, comment_source
+
+
+def _calculate_move_winrate(possible_move: OnlineMoveType, side: str) -> tuple[float, int, str | None]:
+    """Calculate winrate and games played for a possible move."""
+    white_wins = possible_move.get("white", 0)
+    black_wins = possible_move.get("black", 0)
+    draws = possible_move.get("draws", 0)
+    games_played = white_wins + black_wins + draws
+    
+    if games_played == 0:
+        return 0.0, 0, None
+    
+    winrate = (white_wins + draws * .5) / games_played
+    if side == "btime":
+        winrate = 1 - winrate
+    
+    uci_move = possible_move.get("uci")
+    return winrate, games_played, uci_move
+
+
+def _filter_and_sort_explorer_moves(response: OnlineType,
+                                    side: str,
+                                    opening_explorer_cfg: Configuration) -> list[tuple[float, float, str]]:
+    """Filter and sort moves from opening explorer response."""
+    moves: list[tuple[float, float, str]] = []
+    for possible_move in response.get("moves", []):
+        winrate, games_played, uci_move = _calculate_move_winrate(possible_move, side)
+        
+        if games_played >= opening_explorer_cfg.min_games and uci_move:
+            # Add both winrate and games_played so if moves are tied on first metric, second is used
+            moves.append((winrate if opening_explorer_cfg.sort == "winrate" else games_played,
+                          games_played if opening_explorer_cfg.sort == "winrate" else winrate,
+                          uci_move))
+    
+    moves.sort(reverse=True)
+    return moves
 
 
 def get_opening_explorer_move(li: lichess.Lichess, board: chess.Board, game: model.Game,
@@ -937,7 +1215,7 @@ def get_opening_explorer_move(li: lichess.Lichess, board: chess.Board, game: mod
                               ) -> tuple[str | None, chess.engine.InfoDict]:
     """Get a move from lichess's opening explorer."""
     side = wbtime(board)
-    time_left = msec(game.state[side])
+    time_left = msec(game.state.get(side, 0))
     min_time = seconds(opening_explorer_cfg.min_time)
     max_time = seconds(opening_explorer_cfg.max_time)
     source = opening_explorer_cfg.source
@@ -945,44 +1223,22 @@ def get_opening_explorer_move(li: lichess.Lichess, board: chess.Board, game: mod
             and board.uci_variant != "chess"):
         return None, {}
 
-    move = None
-    comment: chess.engine.InfoDict = {}
-    variant = "standard" if board.uci_variant == "chess" else str(board.uci_variant)  # `str` is there only for mypy
+    variant = "standard" if board.uci_variant == "chess" else str(board.uci_variant)
     with contextlib.suppress(Exception):
-        params: dict[str, str | int]
-        if source == "masters":
-            params = {"fen": board.fen(), "moves": 100}
-            response = li.online_book_get("https://explorer.lichess.ovh/masters", params)
-            comment = {"string": "lichess-bot-source:Lichess Opening Explorer (Masters)"}
-        elif source == "player":
-            player = opening_explorer_cfg.player_name
-            if not player:
-                player = game.username
-            params = {"player": player, "fen": board.fen(), "moves": 100, "variant": variant,
-                      "recentGames": 0, "color": "white" if side == "wtime" else "black"}
-            response = li.online_book_get("https://explorer.lichess.ovh/player", params, True)
-            comment = {"string": "lichess-bot-source:Lichess Opening Explorer (Player)"}
-        else:
-            params = {"fen": board.fen(), "moves": 100, "variant": variant, "topGames": 0, "recentGames": 0}
-            response = li.online_book_get("https://explorer.lichess.ovh/lichess", params)
-            comment = {"string": "lichess-bot-source:Lichess Opening Explorer (Lichess)"}
-        moves = []
-        for possible_move in response["moves"]:
-            games_played = possible_move["white"] + possible_move["black"] + possible_move["draws"]
-            winrate = (possible_move["white"] + possible_move["draws"] * .5) / games_played
-            if side == "btime":
-                winrate = 1 - winrate
-            if games_played >= opening_explorer_cfg.min_games:
-                # We add both winrate and games_played to the tuple, so that if 2 moves are tied on the first metric,
-                # the second one will be used.
-                moves.append((winrate if opening_explorer_cfg.sort == "winrate" else games_played,
-                              games_played if opening_explorer_cfg.sort == "winrate" else winrate, possible_move["uci"]))
-        moves.sort(reverse=True)
-        move = moves[0][2]
-        logger.info(f"Got move {move} from lichess opening explorer ({opening_explorer_cfg.sort}: {moves[0][0]})"
-                    f" for game {game.id}")
+        params, url, comment_source = _get_opening_explorer_params(source, board, opening_explorer_cfg,
+                                                                    game, side, variant)
+        response = li.online_book_get(url, params, source == "player")
+        comment: chess.engine.InfoDict = {"string": comment_source}
+        
+        moves = _filter_and_sort_explorer_moves(response, side, opening_explorer_cfg)
+        
+        if moves:
+            move = moves[0][2]
+            logger.info(f"Got move {move} from lichess opening explorer ({opening_explorer_cfg.sort}: {moves[0][0]})"
+                        f" for game {game.id}")
+            return move, comment
 
-    return move, comment
+    return None, {}
 
 
 def get_online_egtb_move(li: lichess.Lichess, board: chess.Board, game: model.Game, online_egtb_cfg: Configuration
@@ -997,7 +1253,7 @@ def get_online_egtb_move(li: lichess.Lichess, board: chess.Board, game: model.Ga
     source = online_egtb_cfg.source
     minimum_time = seconds(online_egtb_cfg.min_time)
     maximum_time = seconds(online_egtb_cfg.max_time)
-    time_left = game.state[wbtime(board)]
+    time_left = game.state.get(wbtime(board), 0)
     if (not use_online_egtb
             or msec(time_left) < minimum_time
             or game.clock_initial > maximum_time
@@ -1051,6 +1307,73 @@ def get_egtb_move(board: chess.Board, game: model.Game, lichess_bot_tbs: Configu
     return chess.engine.PlayResult(None, None)
 
 
+def _create_wdl_mapping() -> dict[str, int]:
+    """Create the WDL (Win/Draw/Loss) name to value mapping."""
+    return {
+        "loss": -2,
+        "maybe-loss": -1,
+        "blessed-loss": -1,
+        "draw": 0,
+        "cursed-win": 1,
+        "maybe-win": 1,
+        "win": 2
+    }
+
+
+def _parse_best_egtb_move(first_move: LichessEGTBMoveType,
+                          name_to_wld: dict[str, int],
+                          game: model.Game) -> tuple[str | None, int]:
+    """Parse the best move from Lichess EGTB response."""
+    move = first_move.get("uci")
+    wdl = name_to_wld.get(first_move.get("category", "draw"), 0) * -1
+    dtz = first_move.get("dtz", 0) * -1
+    dtm = first_move.get("dtm")
+    if dtm:
+        dtm *= -1
+    logger.info(f"Got move {move} from tablebase.lichess.ovh (wdl: {wdl}, dtz: {dtz}, dtm: {dtm}) for game {game.id}")
+    return move, wdl
+
+
+def _filter_good_egtb_moves(moves_list: Sequence[LichessEGTBMoveType | OnlineMoveType],
+                            name_to_wld: dict[str, int]) -> tuple[list[LichessEGTBMoveType | OnlineMoveType], int]:
+    """Filter moves list to only include moves as good as the best move."""
+    best_wdl = name_to_wld.get(moves_list[0].get("category", "draw"), 0) * -1
+
+    def good_enough(possible_move: LichessEGTBMoveType) -> bool:
+        return name_to_wld.get(possible_move.get("category", "draw"), 0) * -1 == best_wdl
+
+    return list(filter(good_enough, moves_list)), best_wdl
+
+
+def _parse_lichess_single_egtb_move(best_move: LichessEGTBMoveType,
+                                    name_to_wld: dict[str, int],
+                                    game: model.Game) -> tuple[str, int]:
+    """Parse a single EGTB move and return the move with its WDL."""
+    move = best_move["uci"]
+    wdl = name_to_wld[best_move["category"]] * -1
+    dtz = best_move["dtz"] * -1
+    dtm = best_move["dtm"]
+    if dtm:
+        dtm *= -1
+    logger.info(f"Got move {move} from tablebase.lichess.ovh (wdl: {wdl}, dtz: {dtz}, dtm: {dtm})"
+                f" for game {game.id}")
+    return move, wdl
+
+
+def _handle_suggest_egtb_moves(possible_moves: list[LichessEGTBMoveType],
+                                best_wdl: int,
+                                name_to_wld: dict[str, int],
+                                game: model.Game) -> tuple[str | list[str], int]:
+    """Handle EGTB suggest mode - return list of moves or single move."""
+    if len(possible_moves) > 1:
+        move_list = [move["uci"] for move in possible_moves]
+        logger.info(f"Suggesting moves from tablebase.lichess.ovh (wdl: {best_wdl}) for game {game.id}")
+        return move_list, best_wdl
+    else:
+        move, wdl = _parse_lichess_single_egtb_move(possible_moves[0], name_to_wld, game)
+        return move, wdl
+
+
 def get_lichess_egtb_move(li: lichess.Lichess, game: model.Game, board: chess.Board, quality: str,
                           variant: str) -> tuple[str | list[str] | None, int, chess.engine.InfoDict]:
     """
@@ -1058,51 +1381,82 @@ def get_lichess_egtb_move(li: lichess.Lichess, game: model.Game, board: chess.Bo
 
     If `move_quality` is `suggest`, then it will return a list of moves for the engine to choose from.
     """
-    name_to_wld = {"loss": -2,
-                   "maybe-loss": -1,
-                   "blessed-loss": -1,
-                   "draw": 0,
-                   "cursed-win": 1,
-                   "maybe-win": 1,
-                   "win": 2}
+    name_to_wld = _create_wdl_mapping()
     pieces = chess.popcount(board.occupied)
     max_pieces = 7 if board.uci_variant == "chess" else 6
+    
     if pieces <= max_pieces:
         data = li.online_book_get(f"https://tablebase.lichess.ovh/{variant}",
                                   params={"fen": board.fen()})
-        if quality == "best":
-            move = data["moves"][0]["uci"]
-            wdl = name_to_wld[data["moves"][0]["category"]] * -1
-            dtz = data["moves"][0]["dtz"] * -1
-            dtm = data["moves"][0]["dtm"]
-            if dtm:
-                dtm *= -1
-            logger.info(f"Got move {move} from tablebase.lichess.ovh (wdl: {wdl}, dtz: {dtz}, dtm: {dtm}) for game {game.id}")
-        else:  # quality == "suggest":
-            best_wdl = name_to_wld[data["moves"][0]["category"]] * -1
+        moves_list = data.get("moves", [])
+        if moves_list:
+            if quality == "best":
+                move, wdl = _parse_best_egtb_move(moves_list[0], name_to_wld, game)
+            else:  # quality == "suggest":
+                possible_moves, best_wdl = _filter_good_egtb_moves(moves_list, name_to_wld)
+                move, wdl = _handle_suggest_egtb_moves(possible_moves, best_wdl, name_to_wld, game)
 
-            def good_enough(possible_move: LichessEGTBMoveType) -> bool:
-                return name_to_wld[possible_move["category"]] * -1 == best_wdl
-
-            possible_moves = list(filter(good_enough, data["moves"]))
-            if len(possible_moves) > 1:
-                move_list = [move["uci"] for move in possible_moves]
-                wdl = best_wdl
-                logger.info(f"Suggesting moves from tablebase.lichess.ovh (wdl: {wdl}) for game {game.id}")
-                return move_list, wdl, {"string": "lichess-bot-source:Lichess EGTB"}
-            else:
-                best_move = possible_moves[0]
-                move = best_move["uci"]
-                wdl = name_to_wld[best_move["category"]] * -1
-                dtz = best_move["dtz"] * -1
-                dtm = best_move["dtm"]
-                if dtm:
-                    dtm *= -1
-                logger.info(f"Got move {move} from tablebase.lichess.ovh (wdl: {wdl}, dtz: {dtz}, dtm: {dtm})"
-                            f" for game {game.id}")
-
-        return move, wdl, {"string": "lichess-bot-source:Lichess EGTB"}
+            return move, wdl, {"string": "lichess-bot-source:Lichess EGTB"}
     return None, -3, {}
+
+
+def _score_to_wdl(score: int) -> int:
+    """Convert ChessDB score to WDL (Win/Draw/Loss) value."""
+    return piecewise_function([(-20000, "e", -2),
+                               (0, "e", -1),
+                               (0, "i", 0),
+                               (20000, "i", 1)], 2, score)
+
+
+def _score_to_dtz(score: int) -> int:
+    """Convert ChessDB score to DTZ (Distance To Zero) value."""
+    return piecewise_function([(-20000, "e", -30000 - score),
+                               (0, "e", -20000 - score),
+                               (0, "i", 0),
+                               (20000, "i", 20000 - score)], 30000 - score, score)
+
+
+def _parse_chessdb_best_egtb_move(data: OnlineType, game: model.Game) -> tuple[str | None, int]:
+    """Parse best move from ChessDB EGTB response."""
+    score = data.get("score", 0)
+    pv = data.get("pv", [])
+    if pv:
+        move = pv[0]
+        wdl = _score_to_wdl(score)
+        dtz = _score_to_dtz(score)
+        logger.info(f"Got move {move} from chessdb.cn (wdl: {wdl}, dtz: {dtz}) for game {game.id}")
+        return move, wdl
+    return None, 0
+
+
+def _filter_good_chessdb_moves(moves_list: list[Any]) -> list[Any]:
+    """Filter ChessDB moves to only include moves as good as the best."""
+    best_wdl = _score_to_wdl(moves_list[0].get("score", 0))
+
+    def good_enough(move: Any) -> bool:
+        return _score_to_wdl(move.get("score", 0)) == best_wdl
+
+    return list(filter(good_enough, moves_list))
+
+
+def _parse_chessdb_suggest_moves(possible_moves: list[Any],
+                                 game: model.Game) -> tuple[str | list[str] | None, int]:
+    """Parse suggested moves from ChessDB EGTB response."""
+    if len(possible_moves) > 1:
+        wdl = _score_to_wdl(possible_moves[0].get("score", 0))
+        move_list = [move.get("uci", "") for move in possible_moves if move.get("uci")]
+        logger.info(f"Suggesting moves from from chessdb.cn (wdl: {wdl}) for game {game.id}")
+        return move_list, wdl
+    else:
+        best_move = possible_moves[0]
+        score = best_move.get("score", 0)
+        move = best_move.get("uci")
+        if move:
+            wdl = _score_to_wdl(score)
+            dtz = _score_to_dtz(score)
+            logger.info(f"Got move {move} from chessdb.cn (wdl: {wdl}, dtz: {dtz}) for game {game.id}")
+            return move, wdl
+    return None, 0
 
 
 def get_chessdb_egtb_move(li: lichess.Lichess, game: model.Game, board: chess.Board,
@@ -1112,47 +1466,22 @@ def get_chessdb_egtb_move(li: lichess.Lichess, game: model.Game, board: chess.Bo
 
     If `move_quality` is `suggest`, then it will return a list of moves for the engine to choose from.
     """
-    def score_to_wdl(score: int) -> int:
-        return piecewise_function([(-20000, "e", -2),
-                                   (0, "e", -1),
-                                   (0, "i", 0),
-                                   (20000, "i", 1)], 2, score)
-
-    def score_to_dtz(score: int) -> int:
-        return piecewise_function([(-20000, "e", -30000 - score),
-                                   (0, "e", -20000 - score),
-                                   (0, "i", 0),
-                                   (20000, "i", 20000 - score)], 30000 - score, score)
-
     action = "querypv" if quality == "best" else "queryall"
     data = li.online_book_get("https://www.chessdb.cn/cdb.php",
                               params={"action": action, "board": board.fen(), "json": 1})
-    if data["status"] == "ok":
+    if data.get("status") == "ok":
         if quality == "best":
-            score = data["score"]
-            move = data["pv"][0]
-            wdl = score_to_wdl(score)
-            dtz = score_to_dtz(score)
-            logger.info(f"Got move {move} from chessdb.cn (wdl: {wdl}, dtz: {dtz}) for game {game.id}")
+            move, wdl = _parse_chessdb_best_egtb_move(data, game)
         else:  # quality == "suggest"
-            best_wdl = score_to_wdl(data["moves"][0]["score"])
-
-            def good_enough(move: ChessDBMoveType) -> bool:
-                return score_to_wdl(move["score"]) == best_wdl
-
-            possible_moves = list(filter(good_enough, cast(list[ChessDBMoveType], data["moves"])))
-            if len(possible_moves) > 1:
-                wdl = score_to_wdl(possible_moves[0]["score"])
-                move_list = [move["uci"] for move in possible_moves]
-                logger.info(f"Suggesting moves from from chessdb.cn (wdl: {wdl}) for game {game.id}")
-                return move_list, wdl, {"string": "lichess-bot-source:ChessDB EGTB"}
+            moves_list = data.get("moves", [])
+            if moves_list:
+                possible_moves = _filter_good_chessdb_moves(moves_list)
+                if possible_moves:
+                    move, wdl = _parse_chessdb_suggest_moves(possible_moves, game)
+                else:
+                    return None, -3, {}
             else:
-                best_move = possible_moves[0]
-                score = best_move["score"]
-                move = best_move["uci"]
-                wdl = score_to_wdl(score)
-                dtz = score_to_dtz(score)
-                logger.info(f"Got move {move} from chessdb.cn (wdl: {wdl}, dtz: {dtz}) for game {game.id}")
+                return None, -3, {}
 
         return move, wdl, {"string": "lichess-bot-source:ChessDB EGTB"}
     return None, -3, {}
@@ -1183,7 +1512,7 @@ def get_syzygy(board: chess.Board, game: model.Game,
             best_wdl = max(map(dtz_to_wdl, moves.values()))
             good_moves = [(move, dtz) for move, dtz in moves.items() if dtz_to_wdl(dtz) == best_wdl]
             if move_quality == "suggest" and len(good_moves) > 1:
-                move = [chess_move for chess_move, dtz in good_moves]
+                move = [chess_move for chess_move, _ in good_moves]
                 logger.info(f"Suggesting moves from syzygy (wdl: {best_wdl}) for game {game.id}")
                 return move, best_wdl
             # There can be multiple moves with the same dtz.
@@ -1270,7 +1599,7 @@ def get_gaviota(board: chess.Board, game: model.Game,
             if move_quality == "suggest":
                 best_moves = good_enough_gaviota_moves(good_moves, best_dtm, min_dtm_to_consider_as_wdl_1)
                 if len(best_moves) > 1:
-                    move = [chess_move for chess_move, dtm in best_moves]
+                    move = [chess_move for chess_move, _ in best_moves]
                     logger.info(f"Suggesting moves from gaviota (pseudo wdl: {pseudo_wdl}) for game {game.id}")
                 else:
                     move, dtm = best_moves[0]
@@ -1387,7 +1716,7 @@ def score_syzygy_moves(board: chess.Board,
                                Callable[[chess.syzygy.Tablebase, chess.Board], int | float],
                        tablebase: chess.syzygy.Tablebase) -> dict[chess.Move, int | float]:
     """Score all the moves using syzygy egtbs."""
-    moves = {}
+    moves: dict[chess.Move, int | float] = {}
     for move in board.legal_moves:
         board.push(move)
         moves[move] = scorer(tablebase, board)
@@ -1400,7 +1729,7 @@ def score_gaviota_moves(board: chess.Board,
                         tablebase: chess.gaviota.NativeTablebase | chess.gaviota.PythonTablebase
                         ) -> dict[chess.Move, int]:
     """Score all the moves using gaviota egtbs."""
-    moves = {}
+    moves: dict[chess.Move, int] = {}
     for move in board.legal_moves:
         board.push(move)
         moves[move] = scorer(tablebase, board)

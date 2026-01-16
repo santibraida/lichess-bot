@@ -1,5 +1,7 @@
 # Upgrading to a BOT account
+
 **WARNING: This is irreversible. [Read more about upgrading to bot account](https://lichess.org/api#operation/botAccountUpgrade).**
+
 - run `python3 lichess-bot.py -u`.
 
 If successful, this step will start a lichess session and the bot will start playing games. In the future, only the commands in the next step will have to be run.

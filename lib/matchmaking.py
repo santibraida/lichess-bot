@@ -23,7 +23,7 @@ class Matchmaking:
     def __init__(self, li: Lichess, config: Configuration, user_profile: UserProfileType) -> None:
         """Initialize values needed for matchmaking."""
         self.li = li
-        self.variants = list(filter(lambda variant: variant != "fromPosition", config.challenge.variants))
+        self.variants: list[str] = [v for v in config.challenge.variants if v != "fromPosition"]
         self.matchmaking_cfg = config.matchmaking
         self.user_profile = user_profile
         self.last_challenge_created_delay = Timer(seconds(25))  # Challenges expire after 20 seconds.
@@ -109,12 +109,12 @@ class Matchmaking:
 
     def perf(self) -> dict[str, PerfType]:
         """Get the bot's rating in every variant. Bullet, blitz, rapid etc. are considered different variants."""
-        user_perf: dict[str, PerfType] = self.user_profile["perfs"]
+        user_perf: dict[str, PerfType] = self.user_profile.get("perfs", {})
         return user_perf
 
     def username(self) -> str:
         """Our username."""
-        username: str = self.user_profile["username"]
+        username: str = self.user_profile.get("username", "")
         return username
 
     def update_user_profile(self) -> None:
@@ -144,72 +144,91 @@ class Matchmaking:
             weights = [1] * len(online_bots)
         return weights
 
-    def choose_opponent(self) -> tuple[str | None, int, int, int, str, str]:
-        """Choose an opponent."""
+    def _get_match_config(self) -> tuple[Configuration, str, str, str]:
+        """Get match configuration with random overrides applied."""
         override_choice = random.choice(self.matchmaking_cfg.overrides.keys() + [None])
         logger.info(f"Using the {override_choice or 'default'} matchmaking configuration.")
-        override = {} if override_choice is None else self.matchmaking_cfg.overrides.lookup(override_choice)
+        override: dict[str, object] = {} if override_choice is None else self.matchmaking_cfg.overrides.lookup(override_choice)
         match_config = self.matchmaking_cfg | override
 
         variant = self.get_random_config_value(match_config, "challenge_variant", self.variants)
         mode = self.get_random_config_value(match_config, "challenge_mode", ["casual", "rated"])
-        rating_preference = match_config.rating_preference
+        rating_preference: str = match_config.rating_preference
+        return match_config, variant, mode, rating_preference
 
-        base_time = random.choice(match_config.challenge_initial_time)
-        increment = random.choice(match_config.challenge_increment)
-        num_days = random.choice(match_config.challenge_days)
+    def _get_time_control(self, match_config: Configuration) -> tuple[int, int, int]:
+        """Get time control values (base_time, increment, num_days)."""
+        base_time: int = random.choice(match_config.challenge_initial_time)
+        increment: int = random.choice(match_config.challenge_increment)
+        num_days: int = random.choice(match_config.challenge_days)
 
         play_correspondence = [bool(num_days), not bool(base_time or increment)]
         if random.choice(play_correspondence):
-            base_time = 0
-            increment = 0
-        else:
-            num_days = 0
+            return 0, 0, num_days
+        return base_time, increment, 0
 
-        game_type = game_category(variant, base_time, increment, num_days)
-
-        min_rating = match_config.opponent_min_rating
-        max_rating = match_config.opponent_max_rating
+    def _get_rating_bounds(self, match_config: Configuration, game_type: str) -> tuple[int, int]:
+        """Get min and max rating bounds for opponent search."""
+        min_rating: int = match_config.opponent_min_rating
+        max_rating: int = match_config.opponent_max_rating
         rating_diff = match_config.opponent_rating_difference
         bot_rating = self.perf().get(game_type, {}).get("rating", 0)
         if rating_diff is not None and bot_rating > 0:
             min_rating = bot_rating - rating_diff
             max_rating = bot_rating + rating_diff
-        logger.info(f"Seeking {game_type} game with opponent rating in [{min_rating}, {max_rating}] ...")
+        return min_rating, max_rating
 
+    def _filter_online_bots(self, game_type: str, min_rating: int, max_rating: int,
+                            variant: str, mode: str) -> list[UserProfileType]:
+        """Filter online bots to find suitable opponents."""
         def is_suitable_opponent(bot: UserProfileType) -> bool:
             perf = bot.get("perfs", {}).get(game_type, {})
-            return (bot["username"] != self.username()
-                    and not self.in_block_list(bot["username"])
+            bot_name = bot.get("username", "")
+            return (bot_name != self.username()
+                    and not self.in_block_list(bot_name)
                     and perf.get("games", 0) > 0
                     and min_rating <= perf.get("rating", 0) <= max_rating)
+
+        def ready_for_challenge(bot: UserProfileType) -> bool:
+            aspects = [variant, game_type, mode] if self.challenge_filter == FilterType.FINE else []
+            bot_name = bot.get("username", "")
+            return all(self.should_accept_challenge(bot_name, aspect) for aspect in aspects)
 
         self.online_block_list.refresh()
         online_bots = self.li.get_online_bots()
         online_bots = list(filter(is_suitable_opponent, online_bots))
-
-        def ready_for_challenge(bot: UserProfileType) -> bool:
-            aspects = [variant, game_type, mode] if self.challenge_filter == FilterType.FINE else []
-            return all(self.should_accept_challenge(bot["username"], aspect) for aspect in aspects)
-
         ready_bots = list(filter(ready_for_challenge, online_bots))
-        online_bots = ready_bots or online_bots
-        bot_username = None
-        weights = self.get_weights(online_bots, rating_preference, min_rating, max_rating, game_type)
+        return ready_bots or online_bots
 
+    def _select_opponent(self, online_bots: list[UserProfileType], rating_preference: str,
+                         min_rating: int, max_rating: int, game_type: str) -> str | None:
+        """Select a random opponent from filtered bots."""
+        weights = self.get_weights(online_bots, rating_preference, min_rating, max_rating, game_type)
         try:
             bot = random.choices(online_bots, weights=weights)[0]
-            bot_profile = self.li.get_public_data(bot["username"])
+            selected_bot_name = bot.get("username", "")
+            bot_profile = self.li.get_public_data(selected_bot_name)
             if bot_profile.get("blocking"):
-                self.add_to_block_list(bot["username"])
-            else:
-                bot_username = bot["username"]
+                self.add_to_block_list(selected_bot_name)
+                return None
+            return selected_bot_name
         except Exception:
             if online_bots:
                 logger.exception("Error:")
             else:
                 logger.error("No suitable bots found to challenge.")
+            return None
 
+    def choose_opponent(self) -> tuple[str | None, int, int, int, str, str]:
+        """Choose an opponent."""
+        match_config, variant, mode, rating_preference = self._get_match_config()
+        base_time, increment, num_days = self._get_time_control(match_config)
+        game_type = game_category(variant, base_time, increment, num_days)
+        min_rating, max_rating = self._get_rating_bounds(match_config, game_type)
+        logger.info(f"Seeking {game_type} game with opponent rating in [{min_rating}, {max_rating}] ...")
+
+        online_bots = self._filter_online_bots(game_type, min_rating, max_rating, variant, mode)
+        bot_username = self._select_opponent(online_bots, rating_preference, min_rating, max_rating, game_type)
         return bot_username, base_time, increment, num_days, variant, mode
 
     def get_random_config_value(self, config: Configuration, parameter: str, choices: list[str]) -> str:
@@ -262,7 +281,7 @@ class Matchmaking:
             rate_limit_delay = self.rate_limit_timer.time_until_expiration()
             time_left = max(postgame_timeout, time_to_next_challenge, rate_limit_delay)
             earliest_challenge_time = datetime.datetime.now() + time_left
-            logger.info(f"Next challenge will be created after {earliest_challenge_time.strftime('%c')}")
+            logger.info("Next challenge will be created after %s", earliest_challenge_time.strftime('%c'))
 
     def add_to_block_list(self, username: str) -> None:
         """Add a bot to the blocklist."""
@@ -299,7 +318,8 @@ class Matchmaking:
 
         Otherwise, we would attempt to cancel the challenge later.
         """
-        self.discard_challenge(event["game"]["id"])
+        game = event.get("game", {})
+        self.discard_challenge(game.get("id", ""))
 
     def declined_challenge(self, event: EventType) -> None:
         """
@@ -307,9 +327,10 @@ class Matchmaking:
 
         Depends on whether `FilterType` is `NONE`, `COARSE`, or `FINE`.
         """
-        challenge = model.Challenge(event["challenge"], self.user_profile)
+        challenge_data = event.get("challenge", {})
+        challenge = model.Challenge(challenge_data, self.user_profile)
         opponent = challenge.challenge_target
-        reason = event["challenge"]["declineReason"]
+        reason = challenge_data.get("declineReason", "unknown")
         logger.info(f"{opponent} declined {challenge}: {reason}")
         self.discard_challenge(challenge.id)
         if not challenge.from_self or self.challenge_filter == FilterType.NONE:
@@ -327,7 +348,7 @@ class Matchmaking:
                                            "standard": challenge.variant,
                                            "variant": challenge.variant}
 
-        reason_key = event["challenge"]["declineReasonKey"].lower()
+        reason_key = challenge_data.get("declineReasonKey", "generic").lower()
         if reason_key not in decline_details:
             logger.warning(f"Unknown decline reason received: {reason_key}")
         game_problem = decline_details.get(reason_key, "") if self.challenge_filter == FilterType.FINE else ""

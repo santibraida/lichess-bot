@@ -137,7 +137,7 @@ class Lichess:
         self.header = {
             "Authorization": f"Bearer {token}"
         }
-        self.baseUrl = url
+        self.base_url = url
         self.session = requests.Session()
         self.session.headers.update(self.header)
         self.other_session = requests.Session()
@@ -184,7 +184,7 @@ class Lichess:
         """
         logging.getLogger("backoff").setLevel(self.logging_level)
         path_template = self.get_path_template(endpoint_name)
-        url = urljoin(self.baseUrl, path_template.format(*template_args))
+        url = urljoin(self.base_url, path_template.format(*template_args))
         response = self.session.get(url, params=params, timeout=timeout, stream=stream)
 
         if is_new_rate_limit(response):
@@ -267,7 +267,7 @@ class Lichess:
         """
         logging.getLogger("backoff").setLevel(self.logging_level)
         path_template = self.get_path_template(endpoint_name)
-        url = urljoin(self.baseUrl, path_template.format(*template_args))
+        url = urljoin(self.base_url, path_template.format(*template_args))
         response = self.session.post(url, data=data, headers=headers, params=params, json=payload, timeout=2)
 
         if endpoint_name == "challenge":
@@ -398,7 +398,7 @@ class Lichess:
     def get_profile(self) -> UserProfileType:
         """Get the bot's profile (e.g. username)."""
         profile = cast(UserProfileType, self.api_get_json("profile"))
-        self.set_user_agent(profile["username"])
+        self.set_user_agent(profile.get("username", ""))
         return profile
 
     def get_ongoing_games(self) -> list[GameType] | None:
@@ -421,11 +421,21 @@ class Lichess:
         self.header.update({"User-Agent": f"lichess-bot/{self.version} user:{username}"})
         self.session.headers.update(self.header)
 
+    @backoff.on_exception(backoff.expo,
+                          (RemoteDisconnected, RequestsConnectionError, HTTPError, ReadTimeout),
+                          max_tries=5,
+                          on_backoff=backoff_handler,
+                          backoff_log_level=logging.DEBUG,
+                          giveup_log_level=logging.DEBUG)
     def get_game_pgn(self, game_id: str) -> str:
         """Get the PGN (Portable Game Notation) record of a game."""
         try:
-            return self.api_get_raw("export", game_id)
+            pgn = self.api_get_raw("export", game_id)
+            if not pgn:
+                logger.warning(f"Received empty PGN from Lichess for game {game_id}")
+            return pgn
         except Exception:
+            logger.exception(f"Failed to fetch PGN from Lichess for game {game_id}")
             return ""
 
     def get_online_bots(self) -> list[UserProfileType]:

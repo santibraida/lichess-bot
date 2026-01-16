@@ -7,7 +7,7 @@ import chess
 from chess.engine import PlayResult, Limit
 import random
 from lib.engine_wrapper import MinimalEngine
-from lib.lichess_types import MOVE, HOMEMADE_ARGS_TYPE
+from lib.lichess_types import MOVE
 import logging
 
 
@@ -26,7 +26,8 @@ class ExampleEngine(MinimalEngine):
 class RandomMove(ExampleEngine):
     """Get a random move."""
 
-    def search(self, board: chess.Board, *args: HOMEMADE_ARGS_TYPE) -> PlayResult:  # noqa: ARG002
+    def search(self, board: chess.Board, time_limit: Limit, ponder: bool, draw_offered: bool,
+               root_moves: MOVE) -> PlayResult:
         """Choose a random move."""
         return PlayResult(random.choice(list(board.legal_moves)), None)
 
@@ -34,7 +35,8 @@ class RandomMove(ExampleEngine):
 class Alphabetical(ExampleEngine):
     """Get the first move when sorted by san representation."""
 
-    def search(self, board: chess.Board, *args: HOMEMADE_ARGS_TYPE) -> PlayResult:  # noqa: ARG002
+    def search(self, board: chess.Board, time_limit: Limit, ponder: bool, draw_offered: bool,
+               root_moves: MOVE) -> PlayResult:
         """Choose the first move alphabetically."""
         moves = list(board.legal_moves)
         moves.sort(key=board.san)
@@ -44,7 +46,8 @@ class Alphabetical(ExampleEngine):
 class FirstMove(ExampleEngine):
     """Get the first move when sorted by uci representation."""
 
-    def search(self, board: chess.Board, *args: HOMEMADE_ARGS_TYPE) -> PlayResult:  # noqa: ARG002
+    def search(self, board: chess.Board, time_limit: Limit, ponder: bool, draw_offered: bool,
+               root_moves: MOVE) -> PlayResult:
         """Choose the first move alphabetically in uci representation."""
         moves = list(board.legal_moves)
         moves.sort(key=str)

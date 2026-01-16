@@ -2,14 +2,21 @@
 from lib import model
 import os
 import logging
+import json
 from datetime import datetime
 from typing import Any
 
 # Setup logger for performance monitoring
 logger = logging.getLogger(__name__)
 
-# Cache for game count to avoid reading filesystem on every challenge
-_games_count_cache: dict[str, int | float] = {"count": 0, "timestamp": 0.0}
+# Stats file for persistent tracking
+STATS_FILE = "game_records/.bot_stats.json"
+
+# Type alias for stats dictionary
+StatsDict = dict[str, str | int]
+
+# Export functions that may be used externally
+__all__ = ["game_specific_options", "_count_games_today", "_increment_game_count", "_record_game_result"]
 
 
 def game_specific_options(game: model.Game) -> dict[str, Any]:
@@ -59,6 +66,9 @@ def is_supported_extra(challenge: model.Challenge) -> bool:
     # 3. SMART CHALLENGE FILTERING
     # Avoid wasting games on problematic matches
     
+    # CRITICAL: Variant check is handled by config.yml variants list
+    # This function only adds extra filtering beyond config
+    
     # Count games played today (simple file-based tracking)
     games_today = _count_games_today()
     
@@ -84,40 +94,86 @@ def is_supported_extra(challenge: model.Challenge) -> bool:
 
 def _count_games_today() -> int:
     """
-    Count games played today by checking PGN directory.
+    Count games played today using a persistent counter file.
     
-    Uses a 5-minute cache to avoid reading filesystem on every challenge.
-    Returns the number of game files created today.
+    Much faster than scanning filesystem. Counter is reset daily.
+    Returns the number of games played today.
     """
-    # Check cache first (refresh every 5 minutes)
-    now = datetime.now().timestamp()
-    if now - _games_count_cache["timestamp"] < 300:  # 5 minutes in seconds
-        logger.debug(f"Using cached game count: {_games_count_cache['count']}")
-        return int(_games_count_cache["count"])
-    
-    # Cache expired, recount
     try:
-        pgn_directory = "game_records"
-        if not os.path.exists(pgn_directory):
-            count = 0
-        else:
-            today = datetime.now().date()
-            count = 0
-            
-            for filename in os.listdir(pgn_directory):
-                if filename.endswith('.pgn'):
-                    filepath = os.path.join(pgn_directory, filename)
-                    file_modified = datetime.fromtimestamp(os.path.getmtime(filepath)).date()
-                    if file_modified == today:
-                        count += 1
+        today = datetime.now().date().isoformat()
         
-        # Update cache
-        _games_count_cache["count"] = count
-        _games_count_cache["timestamp"] = now
-        logger.debug(f"Refreshed game count cache: {count} games today")
-        return count
+        # Create directory if it doesn't exist
+        os.makedirs("game_records", exist_ok=True)
+        
+        # Load existing stats
+        stats: StatsDict
+        if os.path.exists(STATS_FILE):
+            with open(STATS_FILE, 'r') as f:
+                stats = json.load(f)
+        else:
+            stats = {"date": today, "games": 0, "wins": 0, "losses": 0, "draws": 0}
+        
+        # Reset counter if it's a new day
+        if stats.get("date") != today:
+            stats = {"date": today, "games": 0, "wins": 0, "losses": 0, "draws": 0}
+            with open(STATS_FILE, 'w') as f:
+                json.dump(stats, f)
+        
+        return int(stats.get("games", 0))
         
     except Exception as e:
         # If any error occurs, don't block challenges
-        logger.warning(f"Error counting games: {e}")
+        logger.warning(f"Error reading game counter: {e}")
         return 0
+
+
+def _increment_game_count() -> None:
+    """Increment the daily game counter. Call this when a game starts."""
+    try:
+        today = datetime.now().date().isoformat()
+        
+        os.makedirs("game_records", exist_ok=True)
+        
+        stats: StatsDict
+        if os.path.exists(STATS_FILE):
+            with open(STATS_FILE, 'r') as f:
+                stats = json.load(f)
+        else:
+            stats = {"date": today, "games": 0, "wins": 0, "losses": 0, "draws": 0}
+        
+        if stats.get("date") != today:
+            stats = {"date": today, "games": 0, "wins": 0, "losses": 0, "draws": 0}
+        
+        stats["games"] = int(stats.get("games", 0)) + 1
+        
+        with open(STATS_FILE, 'w') as f:
+            json.dump(stats, f)
+            
+    except Exception as e:
+        logger.warning(f"Error incrementing game counter: {e}")
+
+
+def _record_game_result(result: str) -> None:
+    """
+    Record game result (win/loss/draw) in stats.
+    
+    :param result: One of 'win', 'loss', or 'draw'
+    """
+    try:
+        today = datetime.now().date().isoformat()
+        
+        stats: StatsDict
+        if os.path.exists(STATS_FILE):
+            with open(STATS_FILE, 'r') as f:
+                stats = json.load(f)
+        else:
+            return
+        
+        if stats.get("date") == today:
+            stats[result + "s"] = int(stats.get(result + "s", 0)) + 1
+            with open(STATS_FILE, 'w') as f:
+                json.dump(stats, f)
+            logger.info(f"Today's record: {stats['wins']}W-{stats['losses']}L-{stats['draws']}D ({stats['games']} games)")
+            
+    except Exception as e:
+        logger.warning(f"Error recording game result: {e}")

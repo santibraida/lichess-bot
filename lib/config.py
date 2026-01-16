@@ -4,7 +4,7 @@ import yaml
 import os
 import logging
 import math
-from typing import Any
+from typing import Any, cast
 from collections.abc import ItemsView, Callable
 from lib.lichess_types import CONFIG_DICT_TYPE, FilterType
 from lib.timer import minutes, days
@@ -36,7 +36,7 @@ class Configuration:
         :return: `Configuration` if the value is a `dict` else returns the value.
         """
         data = self.config.get(name)
-        return Configuration(data) if isinstance(data, dict) else data
+        return Configuration(cast(CONFIG_DICT_TYPE, data)) if isinstance(data, dict) else data
 
     def items(self) -> ItemsView[str, Any]:
         """:return: All the key-value pairs in this config."""
@@ -67,7 +67,7 @@ class Configuration:
 def config_assert(assertion: bool, error_message: str) -> None:
     """Raise an exception if an assertion is false."""
     if not assertion:
-        raise Exception(error_message)
+        raise ValueError(error_message)
 
 
 def config_warn(assertion: bool, warning_message: str) -> None:
@@ -107,11 +107,12 @@ def set_config_default(config: CONFIG_DICT_TYPE, *sections: str, key: str, defau
     :param force_empty_values: Whether an empty value should be replaced with the default value.
     :return: The new config with the default value inserted if needed.
     """
-    subconfig = config
+    subconfig: CONFIG_DICT_TYPE = config
     for section in sections:
-        subconfig = subconfig.setdefault(section, {})
-        if not isinstance(subconfig, dict):
-            raise Exception(f"The {section} section in {sections} should hold a set of key-value pairs, not a value.")
+        value = subconfig.setdefault(section, {})
+        if not isinstance(value, dict):
+            raise ValueError(f"The {section} section in {sections} should hold a set of key-value pairs, not a value.")
+        subconfig = cast(CONFIG_DICT_TYPE, value)
     if force_empty_values:
         if subconfig.get(key) in [None, ""]:
             subconfig[key] = default
@@ -137,114 +138,115 @@ def change_value_to_list(config: CONFIG_DICT_TYPE, *sections: str, key: str) -> 
         subconfig[key] = [subconfig[key]]
 
 
-def insert_default_values(CONFIG: CONFIG_DICT_TYPE) -> None:
+def insert_default_values(config: CONFIG_DICT_TYPE) -> None:
     """
     Insert the default values of most keys to the config if they are missing.
 
-    :param CONFIG: The bot's config.
+    :param config: The bot's config.
     """
-    set_config_default(CONFIG, key="abort_time", default=20)
-    set_config_default(CONFIG, key="move_overhead", default=1000)
-    set_config_default(CONFIG, key="quit_after_all_games_finish", default=False)
-    set_config_default(CONFIG, key="rate_limiting_delay", default=0)
-    set_config_default(CONFIG, key="pgn_directory", default=None)
-    set_config_default(CONFIG, key="pgn_file_grouping", default="game", force_empty_values=True)
-    set_config_default(CONFIG, key="max_takebacks_accepted", default=0, force_empty_values=True)
-    set_config_default(CONFIG, key="network_restart_max_retries", default=5)
-    set_config_default(CONFIG, key="network_restart_base_delay", default=10)
-    set_config_default(CONFIG, "engine", key="interpreter", default=None)
-    set_config_default(CONFIG, "engine", key="interpreter_options", default=[], force_empty_values=True)
-    change_value_to_list(CONFIG, "engine", key="interpreter_options")
-    set_config_default(CONFIG, "engine", key="working_dir", default=os.getcwd(), force_empty_values=True)
-    set_config_default(CONFIG, "engine", key="silence_stderr", default=False)
-    set_config_default(CONFIG, "engine", "draw_or_resign", key="offer_draw_enabled", default=False)
-    set_config_default(CONFIG, "engine", "draw_or_resign", key="offer_draw_for_egtb_zero", default=True)
-    set_config_default(CONFIG, "engine", "draw_or_resign", key="resign_enabled", default=False)
-    set_config_default(CONFIG, "engine", "draw_or_resign", key="resign_for_egtb_minus_two", default=True)
-    set_config_default(CONFIG, "engine", "draw_or_resign", key="resign_moves", default=3)
-    set_config_default(CONFIG, "engine", "draw_or_resign", key="resign_score", default=-1000)
-    set_config_default(CONFIG, "engine", "draw_or_resign", key="offer_draw_moves", default=5)
-    set_config_default(CONFIG, "engine", "draw_or_resign", key="offer_draw_score", default=0)
-    set_config_default(CONFIG, "engine", "draw_or_resign", key="offer_draw_pieces", default=10)
-    set_config_default(CONFIG, "engine", "online_moves", key="max_out_of_book_moves", default=10)
-    set_config_default(CONFIG, "engine", "online_moves", key="max_retries", default=2, force_empty_values=True)
-    set_config_default(CONFIG, "engine", "online_moves", key="max_depth", default=math.inf, force_empty_values=True)
-    set_config_default(CONFIG, "engine", "online_moves", "online_egtb", key="enabled", default=False)
-    set_config_default(CONFIG, "engine", "online_moves", "online_egtb", key="source", default="lichess")
-    set_config_default(CONFIG, "engine", "online_moves", "online_egtb", key="min_time", default=20)
-    set_config_default(CONFIG, "engine", "online_moves", "online_egtb", key="max_time", default=10800)
-    set_config_default(CONFIG, "engine", "online_moves", "online_egtb", key="max_pieces", default=7)
-    set_config_default(CONFIG, "engine", "online_moves", "online_egtb", key="move_quality", default="best")
-    set_config_default(CONFIG, "engine", "online_moves", "chessdb_book", key="enabled", default=False)
-    set_config_default(CONFIG, "engine", "online_moves", "chessdb_book", key="min_time", default=20)
-    set_config_default(CONFIG, "engine", "online_moves", "chessdb_book", key="max_time", default=10800)
-    set_config_default(CONFIG, "engine", "online_moves", "chessdb_book", key="move_quality", default="good")
-    set_config_default(CONFIG, "engine", "online_moves", "chessdb_book", key="min_depth", default=20)
-    set_config_default(CONFIG, "engine", "online_moves", "lichess_cloud_analysis", key="enabled", default=False)
-    set_config_default(CONFIG, "engine", "online_moves", "lichess_cloud_analysis", key="min_time", default=20)
-    set_config_default(CONFIG, "engine", "online_moves", "lichess_cloud_analysis", key="max_time", default=10800)
-    set_config_default(CONFIG, "engine", "online_moves", "lichess_cloud_analysis", key="move_quality", default="best")
-    set_config_default(CONFIG, "engine", "online_moves", "lichess_cloud_analysis", key="min_depth", default=20)
-    set_config_default(CONFIG, "engine", "online_moves", "lichess_cloud_analysis", key="min_knodes", default=0)
-    set_config_default(CONFIG, "engine", "online_moves", "lichess_cloud_analysis", key="max_score_difference", default=50)
-    set_config_default(CONFIG, "engine", "online_moves", "lichess_opening_explorer", key="enabled", default=False)
-    set_config_default(CONFIG, "engine", "online_moves", "lichess_opening_explorer", key="min_time", default=20)
-    set_config_default(CONFIG, "engine", "online_moves", "lichess_opening_explorer", key="max_time", default=10800)
-    set_config_default(CONFIG, "engine", "online_moves", "lichess_opening_explorer", key="source", default="masters")
-    set_config_default(CONFIG, "engine", "online_moves", "lichess_opening_explorer", key="player_name", default="")
-    set_config_default(CONFIG, "engine", "online_moves", "lichess_opening_explorer", key="sort", default="winrate")
-    set_config_default(CONFIG, "engine", "online_moves", "lichess_opening_explorer", key="min_games", default=10)
-    set_config_default(CONFIG, "engine", "lichess_bot_tbs", "syzygy", key="enabled", default=False)
-    set_config_default(CONFIG, "engine", "lichess_bot_tbs", "syzygy", key="max_pieces", default=7)
-    set_config_default(CONFIG, "engine", "lichess_bot_tbs", "syzygy", key="move_quality", default="best")
-    set_config_default(CONFIG, "engine", "lichess_bot_tbs", "gaviota", key="enabled", default=False)
-    set_config_default(CONFIG, "engine", "lichess_bot_tbs", "gaviota", key="max_pieces", default=5)
-    set_config_default(CONFIG, "engine", "lichess_bot_tbs", "gaviota", key="move_quality", default="best")
-    set_config_default(CONFIG, "engine", "lichess_bot_tbs", "gaviota", key="min_dtm_to_consider_as_wdl_1", default=120)
-    set_config_default(CONFIG, "engine", "polyglot", key="enabled", default=False)
-    set_config_default(CONFIG, "engine", "polyglot", key="max_depth", default=8)
-    set_config_default(CONFIG, "engine", "polyglot", key="selection", default="weighted_random")
-    set_config_default(CONFIG, "engine", "polyglot", key="min_weight", default=1)
-    set_config_default(CONFIG, "engine", "polyglot", key="normalization", default="none")
-    set_config_default(CONFIG, "challenge", key="concurrency", default=1)
-    set_config_default(CONFIG, "challenge", key="sort_by", default="best")
-    set_config_default(CONFIG, "challenge", key="preference", default="none")
-    set_config_default(CONFIG, "challenge", key="accept_bot", default=False)
-    set_config_default(CONFIG, "challenge", key="only_bot", default=False)
-    set_config_default(CONFIG, "challenge", key="max_increment", default=180)
-    set_config_default(CONFIG, "challenge", key="min_increment", default=0)
-    set_config_default(CONFIG, "challenge", key="max_base", default=math.inf)
-    set_config_default(CONFIG, "challenge", key="min_base", default=0)
-    set_config_default(CONFIG, "challenge", key="max_days", default=math.inf)
-    set_config_default(CONFIG, "challenge", key="min_days", default=1)
-    set_config_default(CONFIG, "challenge", key="block_list", default=[], force_empty_values=True)
-    set_config_default(CONFIG, "challenge", key="online_block_list", default=[], force_empty_values=True)
-    set_config_default(CONFIG, "challenge", key="allow_list", default=[], force_empty_values=True)
-    set_config_default(CONFIG, "challenge", key="max_simultaneous_games_per_user", default=5)
-    set_config_default(CONFIG, "correspondence", key="checkin_period", default=600)
-    set_config_default(CONFIG, "correspondence", key="move_time", default=60, force_empty_values=True)
-    set_config_default(CONFIG, "correspondence", key="disconnect_time", default=300)
-    set_config_default(CONFIG, "matchmaking", key="challenge_timeout", default=30, force_empty_values=True)
-    CONFIG["matchmaking"]["challenge_timeout"] = max(CONFIG["matchmaking"]["challenge_timeout"], 1)
-    set_config_default(CONFIG, "matchmaking", key="block_list", default=[], force_empty_values=True)
-    set_config_default(CONFIG, "matchmaking", key="online_block_list", default=[], force_empty_values=True)
-    set_config_default(CONFIG, "matchmaking", key="include_challenge_block_list", default=False, force_empty_values=True)
-    default_filter = (CONFIG.get("matchmaking") or {}).get("delay_after_decline") or FilterType.NONE.value
-    set_config_default(CONFIG, "matchmaking", key="challenge_filter", default=default_filter, force_empty_values=True)
-    set_config_default(CONFIG, "matchmaking", key="allow_matchmaking", default=False)
-    set_config_default(CONFIG, "matchmaking", key="challenge_initial_time", default=[None], force_empty_values=True)
-    change_value_to_list(CONFIG, "matchmaking", key="challenge_initial_time")
-    set_config_default(CONFIG, "matchmaking", key="challenge_increment", default=[None], force_empty_values=True)
-    change_value_to_list(CONFIG, "matchmaking", key="challenge_increment")
-    set_config_default(CONFIG, "matchmaking", key="challenge_days", default=[None], force_empty_values=True)
-    change_value_to_list(CONFIG, "matchmaking", key="challenge_days")
-    set_config_default(CONFIG, "matchmaking", key="opponent_min_rating", default=600, force_empty_values=True)
-    set_config_default(CONFIG, "matchmaking", key="opponent_max_rating", default=4000, force_empty_values=True)
-    set_config_default(CONFIG, "matchmaking", key="rating_preference", default="none")
-    set_config_default(CONFIG, "matchmaking", key="challenge_variant", default="random")
-    set_config_default(CONFIG, "matchmaking", key="challenge_mode", default="random")
-    set_config_default(CONFIG, "matchmaking", key="overrides", default={}, force_empty_values=True)
-    for override_config in CONFIG["matchmaking"]["overrides"].values():
+    set_config_default(config, key="abort_time", default=20)
+    set_config_default(config, key="move_overhead", default=1000)
+    set_config_default(config, key="quit_after_all_games_finish", default=False)
+    set_config_default(config, key="rate_limiting_delay", default=0)
+    set_config_default(config, key="pgn_directory", default=None)
+    set_config_default(config, key="pgn_file_grouping", default="game", force_empty_values=True)
+    set_config_default(config, key="max_takebacks_accepted", default=0, force_empty_values=True)
+    set_config_default(config, key="network_restart_max_retries", default=5)
+    set_config_default(config, key="network_restart_base_delay", default=10)
+    set_config_default(config, "engine", key="interpreter", default=None)
+    set_config_default(config, "engine", key="interpreter_options", default=[], force_empty_values=True)
+    change_value_to_list(config, "engine", key="interpreter_options")
+    set_config_default(config, "engine", key="working_dir", default=os.getcwd(), force_empty_values=True)
+    set_config_default(config, "engine", key="silence_stderr", default=False)
+    set_config_default(config, "engine", "draw_or_resign", key="offer_draw_enabled", default=False)
+    set_config_default(config, "engine", "draw_or_resign", key="offer_draw_for_egtb_zero", default=True)
+    set_config_default(config, "engine", "draw_or_resign", key="resign_enabled", default=False)
+    set_config_default(config, "engine", "draw_or_resign", key="resign_for_egtb_minus_two", default=True)
+    set_config_default(config, "engine", "draw_or_resign", key="resign_moves", default=3)
+    set_config_default(config, "engine", "draw_or_resign", key="resign_score", default=-1000)
+    set_config_default(config, "engine", "draw_or_resign", key="offer_draw_moves", default=5)
+    set_config_default(config, "engine", "draw_or_resign", key="offer_draw_score", default=0)
+    set_config_default(config, "engine", "draw_or_resign", key="offer_draw_pieces", default=10)
+    set_config_default(config, "engine", "online_moves", key="max_out_of_book_moves", default=10)
+    set_config_default(config, "engine", "online_moves", key="max_retries", default=2, force_empty_values=True)
+    set_config_default(config, "engine", "online_moves", key="max_depth", default=math.inf, force_empty_values=True)
+    set_config_default(config, "engine", "online_moves", "online_egtb", key="enabled", default=False)
+    set_config_default(config, "engine", "online_moves", "online_egtb", key="source", default="lichess")
+    set_config_default(config, "engine", "online_moves", "online_egtb", key="min_time", default=20)
+    set_config_default(config, "engine", "online_moves", "online_egtb", key="max_time", default=10800)
+    set_config_default(config, "engine", "online_moves", "online_egtb", key="max_pieces", default=7)
+    set_config_default(config, "engine", "online_moves", "online_egtb", key="move_quality", default="best")
+    set_config_default(config, "engine", "online_moves", "chessdb_book", key="enabled", default=False)
+    set_config_default(config, "engine", "online_moves", "chessdb_book", key="min_time", default=20)
+    set_config_default(config, "engine", "online_moves", "chessdb_book", key="max_time", default=10800)
+    set_config_default(config, "engine", "online_moves", "chessdb_book", key="move_quality", default="good")
+    set_config_default(config, "engine", "online_moves", "chessdb_book", key="min_depth", default=20)
+    set_config_default(config, "engine", "online_moves", "lichess_cloud_analysis", key="enabled", default=False)
+    set_config_default(config, "engine", "online_moves", "lichess_cloud_analysis", key="min_time", default=20)
+    set_config_default(config, "engine", "online_moves", "lichess_cloud_analysis", key="max_time", default=10800)
+    set_config_default(config, "engine", "online_moves", "lichess_cloud_analysis", key="move_quality", default="best")
+    set_config_default(config, "engine", "online_moves", "lichess_cloud_analysis", key="min_depth", default=20)
+    set_config_default(config, "engine", "online_moves", "lichess_cloud_analysis", key="min_knodes", default=0)
+    set_config_default(config, "engine", "online_moves", "lichess_cloud_analysis", key="max_score_difference", default=50)
+    set_config_default(config, "engine", "online_moves", "lichess_opening_explorer", key="enabled", default=False)
+    set_config_default(config, "engine", "online_moves", "lichess_opening_explorer", key="min_time", default=20)
+    set_config_default(config, "engine", "online_moves", "lichess_opening_explorer", key="max_time", default=10800)
+    set_config_default(config, "engine", "online_moves", "lichess_opening_explorer", key="source", default="masters")
+    set_config_default(config, "engine", "online_moves", "lichess_opening_explorer", key="player_name", default="")
+    set_config_default(config, "engine", "online_moves", "lichess_opening_explorer", key="sort", default="winrate")
+    set_config_default(config, "engine", "online_moves", "lichess_opening_explorer", key="min_games", default=10)
+    set_config_default(config, "engine", "lichess_bot_tbs", "syzygy", key="enabled", default=False)
+    set_config_default(config, "engine", "lichess_bot_tbs", "syzygy", key="max_pieces", default=7)
+    set_config_default(config, "engine", "lichess_bot_tbs", "syzygy", key="move_quality", default="best")
+    set_config_default(config, "engine", "lichess_bot_tbs", "gaviota", key="enabled", default=False)
+    set_config_default(config, "engine", "lichess_bot_tbs", "gaviota", key="max_pieces", default=5)
+    set_config_default(config, "engine", "lichess_bot_tbs", "gaviota", key="move_quality", default="best")
+    set_config_default(config, "engine", "lichess_bot_tbs", "gaviota", key="min_dtm_to_consider_as_wdl_1", default=120)
+    set_config_default(config, "engine", "polyglot", key="enabled", default=False)
+    set_config_default(config, "engine", "polyglot", key="max_depth", default=8)
+    set_config_default(config, "engine", "polyglot", key="selection", default="weighted_random")
+    set_config_default(config, "engine", "polyglot", key="min_weight", default=1)
+    set_config_default(config, "engine", "polyglot", key="normalization", default="none")
+    set_config_default(config, "challenge", key="concurrency", default=1)
+    set_config_default(config, "challenge", key="sort_by", default="best")
+    set_config_default(config, "challenge", key="preference", default="none")
+    set_config_default(config, "challenge", key="accept_bot", default=False)
+    set_config_default(config, "challenge", key="only_bot", default=False)
+    set_config_default(config, "challenge", key="max_increment", default=180)
+    set_config_default(config, "challenge", key="min_increment", default=0)
+    set_config_default(config, "challenge", key="max_base", default=math.inf)
+    set_config_default(config, "challenge", key="min_base", default=0)
+    set_config_default(config, "challenge", key="max_days", default=math.inf)
+    set_config_default(config, "challenge", key="min_days", default=1)
+    set_config_default(config, "challenge", key="block_list", default=[], force_empty_values=True)
+    set_config_default(config, "challenge", key="online_block_list", default=[], force_empty_values=True)
+    set_config_default(config, "challenge", key="allow_list", default=[], force_empty_values=True)
+    set_config_default(config, "challenge", key="max_simultaneous_games_per_user", default=5)
+    set_config_default(config, "correspondence", key="checkin_period", default=600)
+    set_config_default(config, "correspondence", key="move_time", default=60, force_empty_values=True)
+    set_config_default(config, "correspondence", key="disconnect_time", default=300)
+    set_config_default(config, "matchmaking", key="challenge_timeout", default=30, force_empty_values=True)
+    config["matchmaking"]["challenge_timeout"] = max(config["matchmaking"]["challenge_timeout"], 1)
+    set_config_default(config, "matchmaking", key="block_list", default=[], force_empty_values=True)
+    set_config_default(config, "matchmaking", key="online_block_list", default=[], force_empty_values=True)
+    set_config_default(config, "matchmaking", key="include_challenge_block_list", default=False, force_empty_values=True)
+    matchmaking_config = cast(CONFIG_DICT_TYPE, config.get("matchmaking") or {})
+    default_filter: str = matchmaking_config.get("delay_after_decline") or FilterType.NONE.value
+    set_config_default(config, "matchmaking", key="challenge_filter", default=default_filter, force_empty_values=True)
+    set_config_default(config, "matchmaking", key="allow_matchmaking", default=False)
+    set_config_default(config, "matchmaking", key="challenge_initial_time", default=[None], force_empty_values=True)
+    change_value_to_list(config, "matchmaking", key="challenge_initial_time")
+    set_config_default(config, "matchmaking", key="challenge_increment", default=[None], force_empty_values=True)
+    change_value_to_list(config, "matchmaking", key="challenge_increment")
+    set_config_default(config, "matchmaking", key="challenge_days", default=[None], force_empty_values=True)
+    change_value_to_list(config, "matchmaking", key="challenge_days")
+    set_config_default(config, "matchmaking", key="opponent_min_rating", default=600, force_empty_values=True)
+    set_config_default(config, "matchmaking", key="opponent_max_rating", default=4000, force_empty_values=True)
+    set_config_default(config, "matchmaking", key="rating_preference", default="none")
+    set_config_default(config, "matchmaking", key="challenge_variant", default="random")
+    set_config_default(config, "matchmaking", key="challenge_mode", default="random")
+    set_config_default(config, "matchmaking", key="overrides", default={}, force_empty_values=True)
+    for override_config in config["matchmaking"]["overrides"].values():
         for parameter in ["challenge_initial_time", "challenge_increment", "challenge_days"]:
             if parameter in override_config:
                 set_config_default(override_config, key=parameter, default=[None], force_empty_values=True)
@@ -252,81 +254,87 @@ def insert_default_values(CONFIG: CONFIG_DICT_TYPE) -> None:
 
     for section in ["engine", "correspondence"]:
         for ponder in ["ponder", "uci_ponder"]:
-            set_config_default(CONFIG, section, key=ponder, default=False)
+            set_config_default(config, section, key=ponder, default=False)
 
     for greeting in ["hello", "goodbye"]:
         for target in ["", "_spectators"]:
-            set_config_default(CONFIG, "greeting", key=greeting + target, default="", force_empty_values=True)
+            set_config_default(config, "greeting", key=greeting + target, default="", force_empty_values=True)
 
 
-def process_block_list(CONFIG: CONFIG_DICT_TYPE) -> None:
+def process_block_list(config: CONFIG_DICT_TYPE) -> None:
     """
     Retrieve online block lists and copy over challenge blocklist if necessary.
 
-    :param CONFIG: The bot's config.
+    :param config: The bot's config.
     """
-    if CONFIG["matchmaking"]["include_challenge_block_list"]:
-        CONFIG["matchmaking"]["block_list"].extend(CONFIG["challenge"]["block_list"])
+    if config["matchmaking"]["include_challenge_block_list"]:
+        config["matchmaking"]["block_list"].extend(config["challenge"]["block_list"])
 
 
-def log_config(CONFIG: CONFIG_DICT_TYPE, alternate_log_function: Callable[[str], Any] | None = None) -> None:
+def log_config(config: CONFIG_DICT_TYPE, alternate_log_function: Callable[[str], Any] | None = None) -> None:
     """
     Log the config to make debugging easier.
 
-    :param CONFIG: The bot's config.
+    :param config: The bot's config.
     """
-    logger_config = CONFIG.copy()
+    logger_config = config.copy()
     logger_config["token"] = "logger"  # noqa: S105 (Possible hardcoded password)
     destination = alternate_log_function or logger.debug
     destination(f"Config:\n{yaml.dump(logger_config, sort_keys=False)}")
     destination("====================")
 
 
-def validate_config(CONFIG: CONFIG_DICT_TYPE) -> None:
-    """Check if the config is valid."""
-    check_config_section(CONFIG, "token", str)
-    check_config_section(CONFIG, "url", str)
-    check_config_section(CONFIG, "engine", dict)
-    check_config_section(CONFIG, "challenge", dict)
-    check_config_section(CONFIG, "dir", str, "engine")
-    check_config_section(CONFIG, "name", str, "engine")
+def _validate_engine_paths(config: CONFIG_DICT_TYPE) -> None:
+    """Validate engine directory and file paths."""
+    engine_config = cast(CONFIG_DICT_TYPE, config["engine"])
+    config_assert(os.path.isdir(engine_config["dir"]),
+                  f'Your engine directory `{engine_config["dir"]}` is not a directory.')
 
-    config_assert(os.path.isdir(CONFIG["engine"]["dir"]),
-                  f'Your engine directory `{CONFIG["engine"]["dir"]}` is not a directory.')
-
-    working_dir = CONFIG["engine"].get("working_dir")
-    config_assert(not working_dir or os.path.isdir(working_dir),
+    working_dir = engine_config.get("working_dir")
+    config_assert(not working_dir or os.path.isdir(str(working_dir)),
                   f"Your engine's working directory `{working_dir}` is not a directory.")
 
-    engine = os.path.join(CONFIG["engine"]["dir"], CONFIG["engine"]["name"])
-    config_assert(os.path.isfile(engine) or CONFIG["engine"]["protocol"] == "homemade",
+    engine: str = os.path.join(str(engine_config["dir"]), str(engine_config["name"]))
+    config_assert(os.path.isfile(engine) or engine_config["protocol"] == "homemade",
                   f"The engine {engine} file does not exist.")
-    config_assert(os.access(engine, os.X_OK) or CONFIG["engine"]["protocol"] == "homemade",
+    config_assert(os.access(engine, os.X_OK) or engine_config["protocol"] == "homemade",
                   f"The engine {engine} doesn't have execute (x) permission. Try: chmod +x {engine}")
 
-    if CONFIG["engine"]["protocol"] == "xboard":
+
+def _validate_xboard_engine(config: CONFIG_DICT_TYPE) -> None:
+    """Validate XBoard engine settings."""
+    engine_config = cast(CONFIG_DICT_TYPE, config["engine"])
+    if engine_config["protocol"] == "xboard":
         for section, subsection in (("online_moves", "online_egtb"),
                                     ("lichess_bot_tbs", "syzygy"),
                                     ("lichess_bot_tbs", "gaviota")):
-            online_section = (CONFIG["engine"].get(section) or {}).get(subsection) or {}
+            section_config = cast(CONFIG_DICT_TYPE, engine_config.get(section) or {})
+            online_section = cast(CONFIG_DICT_TYPE, section_config.get(subsection) or {})
             config_assert(online_section.get("move_quality") != "suggest" or not online_section.get("enabled"),
                           f"XBoard engines can't be used with `move_quality` set to `suggest` in {subsection}.")
 
-    config_warn(CONFIG["challenge"]["concurrency"] > 0, "With challenge.concurrency set to 0, the bot won't accept or create "
-                                                        "any challenges.")
 
-    config_assert(CONFIG["challenge"]["sort_by"] in ["best", "first"], "challenge.sort_by can be either `first` or `best`.")
-    config_assert(CONFIG["challenge"]["preference"] in ["none", "human", "bot"],
+def _validate_challenge_settings(config: CONFIG_DICT_TYPE) -> None:
+    """Validate challenge configuration settings."""
+    config_warn(config["challenge"]["concurrency"] > 0,
+                "With challenge.concurrency set to 0, the bot won't accept or create any challenges.")
+
+    config_assert(config["challenge"]["sort_by"] in ["best", "first"],
+                  "challenge.sort_by can be either `first` or `best`.")
+    config_assert(config["challenge"]["preference"] in ["none", "human", "bot"],
                   "challenge.preference should be `none`, `human`, or `bot`.")
 
     min_max_template = ("challenge.max_{setting} < challenge.min_{setting} will result "
                         "in no {game_type} challenges being accepted.")
     for setting in ["increment", "base", "days"]:
         game_type = "correspondence" if setting == "days" else "real-time"
-        config_warn(CONFIG["challenge"][f"min_{setting}"] <= CONFIG["challenge"][f"max_{setting}"],
+        config_warn(config["challenge"][f"min_{setting}"] <= config["challenge"][f"max_{setting}"],
                     min_max_template.format(setting=setting, game_type=game_type))
 
-    matchmaking = CONFIG["matchmaking"]
+
+def _validate_matchmaking_settings(config: CONFIG_DICT_TYPE) -> None:
+    """Validate matchmaking configuration settings."""
+    matchmaking = config["matchmaking"]
     matchmaking_enabled = matchmaking["allow_matchmaking"]
 
     if matchmaking_enabled:
@@ -337,27 +345,14 @@ def validate_config(CONFIG: CONFIG_DICT_TYPE) -> None:
                     "matchmaking.opponent_rating_difference < 0 will result in no challenges being created.")
         max_games_per_day = 100
         game_timeout = minutes(matchmaking["challenge_timeout"])
-        config_warn(game_timeout*max_games_per_day >= days(1),
-                    f"A bot is only allowed to play {max_games_per_day} games per day against other bots. Please check your "
-                    "config file to make sure your bot won't use up all its allotted games quickly.")
-
-    pgn_directory = CONFIG["pgn_directory"]
-    in_docker = os.environ.get("LICHESS_BOT_DOCKER")
-    config_warn(not pgn_directory or not in_docker,
-                f"Games will be saved to '{pgn_directory}', please ensure this folder is in a mounted "
-                "volume; Using the Docker's container internal file system will prevent "
-                "you accessing the saved files and can lead to disk "
-                "saturation.")
-
-    valid_pgn_grouping_options = ["game", "opponent", "all"]
-    config_pgn_choice = CONFIG["pgn_file_grouping"]
-    config_assert(config_pgn_choice in valid_pgn_grouping_options,
-                  f"The `pgn_file_grouping` choice of `{config_pgn_choice}` is not valid. "
-                  f"Please choose from {valid_pgn_grouping_options}.")
+        config_warn(game_timeout * max_games_per_day >= days(1),
+                    f"A bot is only allowed to play {max_games_per_day} games per day against other bots. "
+                    "Please check your config file to make sure your bot won't use up all its allotted games quickly.")
 
     def has_valid_list(name: str) -> bool:
         entries = matchmaking.get(name)
         return isinstance(entries, list) and entries[0] is not None
+
     matchmaking_has_values = (has_valid_list("challenge_initial_time")
                               and has_valid_list("challenge_increment")
                               or has_valid_list("challenge_days"))
@@ -375,44 +370,87 @@ def validate_config(CONFIG: CONFIG_DICT_TYPE) -> None:
                   f"{matchmaking.get('rating_preference')} is not a valid `matchmaking:rating_preference` option. "
                   f"Valid options are 'none', 'high', or 'low'.")
 
+
+def _validate_pgn_settings(config: CONFIG_DICT_TYPE) -> None:
+    """Validate PGN file settings."""
+    pgn_directory = config["pgn_directory"]
+    in_docker = os.environ.get("LICHESS_BOT_DOCKER")
+    config_warn(not pgn_directory or not in_docker,
+                f"Games will be saved to '{pgn_directory}', please ensure this folder is in a mounted "
+                "volume; Using the Docker's container internal file system will prevent "
+                "you accessing the saved files and can lead to disk saturation.")
+
+    valid_pgn_grouping_options = ["game", "opponent", "all"]
+    config_pgn_choice = config["pgn_file_grouping"]
+    config_assert(config_pgn_choice in valid_pgn_grouping_options,
+                  f"The `pgn_file_grouping` choice of `{config_pgn_choice}` is not valid. "
+                  f"Please choose from {valid_pgn_grouping_options}.")
+
+
+def _validate_book_and_tablebase_settings(config: CONFIG_DICT_TYPE) -> None:
+    """Validate book and tablebase selection settings."""
+    engine_config = cast(CONFIG_DICT_TYPE, config["engine"])
     selection_choices = {"polyglot": ["weighted_random", "uniform_random", "best_move"],
                          "chessdb_book": ["all", "good", "best"],
                          "lichess_cloud_analysis": ["good", "best"],
                          "online_egtb": ["best", "suggest"]}
     for db_name, valid_selections in selection_choices.items():
         is_online = db_name != "polyglot"
-        db_section = (CONFIG["engine"].get("online_moves") or {}) if is_online else CONFIG["engine"]
-        db_config = db_section.get(db_name) or {}
+        db_section = cast(CONFIG_DICT_TYPE, engine_config.get("online_moves") or {}) if is_online else engine_config
+        db_config = cast(CONFIG_DICT_TYPE, db_section.get(db_name) or {})
         select_key = "selection" if db_name == "polyglot" else "move_quality"
-        selection = db_config.get(select_key)
+        selection: Any = db_config.get(select_key)
         select = f"{'online_moves:' if is_online else ''}{db_name}:{select_key}"
         config_assert(selection in valid_selections,
                       f"`{selection}` is not a valid `engine:{select}` value. "
                       f"Please choose from {valid_selections}.")
 
-    polyglot_section = CONFIG["engine"].get("polyglot") or {}
+    polyglot_section = cast(CONFIG_DICT_TYPE, engine_config.get("polyglot") or {})
     config_assert(polyglot_section.get("normalization") in ["none", "max", "sum"],
                   f"`{polyglot_section.get('normalization')}` is not a valid choice for "
                   f"`engine:polyglot:normalization`. Please choose from ['none', 'max', 'sum'].")
 
-    lichess_tbs_config = CONFIG["engine"].get("lichess_bot_tbs") or {}
+    lichess_tbs_config = cast(CONFIG_DICT_TYPE, engine_config.get("lichess_bot_tbs") or {})
     quality_selections = ["best", "suggest"]
     for tb in ["syzygy", "gaviota"]:
-        selection = (lichess_tbs_config.get(tb) or {}).get("move_quality")
+        tb_config = cast(CONFIG_DICT_TYPE, lichess_tbs_config.get(tb) or {})
+        selection = tb_config.get("move_quality")
         config_assert(selection in quality_selections,
                       f"`{selection}` is not a valid choice for `engine:lichess_bot_tbs:{tb}:move_quality`. "
                       f"Please choose from {quality_selections}.")
 
+
+def _validate_opening_explorer_settings(config: CONFIG_DICT_TYPE) -> None:
+    """Validate opening explorer settings."""
+    engine_config = cast(CONFIG_DICT_TYPE, config["engine"])
     explorer_choices = {"source": ["lichess", "masters", "player"],
                         "sort": ["winrate", "games_played"]}
-    explorer_config = (CONFIG["engine"].get("online_moves") or {}).get("lichess_opening_explorer")
+    online_moves = cast(CONFIG_DICT_TYPE, engine_config.get("online_moves") or {})
+    explorer_config = cast(CONFIG_DICT_TYPE | None, online_moves.get("lichess_opening_explorer"))
     if explorer_config:
         for parameter, choice_list in explorer_choices.items():
-            explorer_choice = explorer_config.get(parameter)
+            explorer_choice: Any = explorer_config.get(parameter)
             config_assert(explorer_choice in choice_list,
                           f"`{explorer_choice}` is not a valid"
                           f" `engine:online_moves:lichess_opening_explorer:{parameter}`"
                           f" value. Please choose from {choice_list}.")
+
+def validate_config(config: CONFIG_DICT_TYPE) -> None:
+    """Check if the config is valid."""
+    check_config_section(config, "token", str)
+    check_config_section(config, "url", str)
+    check_config_section(config, "engine", dict)
+    check_config_section(config, "challenge", dict)
+    check_config_section(config, "dir", str, "engine")
+    check_config_section(config, "name", str, "engine")
+
+    _validate_engine_paths(config)
+    _validate_xboard_engine(config)
+    _validate_challenge_settings(config)
+    _validate_matchmaking_settings(config)
+    _validate_pgn_settings(config)
+    _validate_book_and_tablebase_settings(config)
+    _validate_opening_explorer_settings(config)
 
 
 def load_config(config_file: str) -> Configuration:
@@ -422,12 +460,7 @@ def load_config(config_file: str) -> Configuration:
     :param config_file: The filename of the config (usually `config.yml`).
     :return: A `Configuration` object containing the config.
     """
-    with open(config_file) as stream:
-        try:
-            CONFIG = yaml.safe_load(stream)
-        except Exception:
-            logger.exception("There appears to be a syntax problem with your config.yml")
-            raise
+    CONFIG = _load_config_with_inheritance(config_file)
 
     log_config(CONFIG)
 
@@ -440,3 +473,63 @@ def load_config(config_file: str) -> Configuration:
     validate_config(CONFIG)
 
     return Configuration(CONFIG)
+
+
+def _deep_merge(base: CONFIG_DICT_TYPE, override: CONFIG_DICT_TYPE) -> CONFIG_DICT_TYPE:
+    """
+    Deep merge two dictionaries. Values in override take precedence.
+    
+    :param base: The base configuration dictionary.
+    :param override: The override configuration dictionary.
+    :return: A new dictionary with merged values.
+    """
+    result = base.copy()
+    for key, value in override.items():
+        if key in result and isinstance(result[key], dict) and isinstance(value, dict):
+            result[key] = _deep_merge(cast(CONFIG_DICT_TYPE, result[key]), cast(CONFIG_DICT_TYPE, value))
+        else:
+            result[key] = value
+    return result
+
+
+def _load_config_with_inheritance(config_file: str, loaded_files: set[str] | None = None) -> CONFIG_DICT_TYPE:
+    """
+    Load a config file with support for inheritance via 'extends' field.
+    
+    :param config_file: The filename of the config.
+    :param loaded_files: Set of already loaded files to prevent circular inheritance.
+    :return: The merged configuration dictionary.
+    """
+    if loaded_files is None:
+        loaded_files = set()
+    
+    # Get absolute path for circular dependency detection
+    abs_path = os.path.abspath(config_file)
+    if abs_path in loaded_files:
+        raise ValueError(f"Circular config inheritance detected: {config_file}")
+    loaded_files.add(abs_path)
+    
+    with open(config_file) as stream:
+        try:
+            CONFIG = yaml.safe_load(stream)
+        except Exception:
+            logger.exception(f"There appears to be a syntax problem with {config_file}")
+            raise
+    
+    # Check for inheritance
+    extends = CONFIG.pop("extends", None)
+    if extends:
+        # Resolve path relative to the current config file's directory
+        config_dir = os.path.dirname(config_file) or "."
+        base_config_path = os.path.join(config_dir, extends)
+        
+        if not os.path.exists(base_config_path):
+            raise ValueError(f"Base config file not found: {base_config_path} (referenced from {config_file})")
+        
+        logger.info(f"Loading base config: {base_config_path}")
+        base_config = _load_config_with_inheritance(base_config_path, loaded_files)
+        
+        # Merge: base config first, then override with current config
+        CONFIG = _deep_merge(base_config, CONFIG)
+    
+    return CONFIG

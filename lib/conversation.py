@@ -17,11 +17,11 @@ class ChatLine:
 
     def __init__(self, message_info: GameEventType) -> None:
         """Information about the message."""
-        self.room = message_info["room"]
+        self.room = message_info.get("room", "")
         """Whether the message was sent in the chat room or in the spectator room."""
-        self.username = message_info["username"]
+        self.username = message_info.get("username", "")
         """The username of the account that sent the message."""
-        self.text = message_info["text"]
+        self.text = message_info.get("text", "")
         """The message sent."""
 
 
