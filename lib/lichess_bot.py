@@ -527,12 +527,16 @@ def check_online_status(li: lichess.Lichess, user_profile: UserProfileType, last
     """Check if lichess.org thinks the bot is online or not. If it isn't, we restart it."""
     if last_check_online_time.is_expired():
         try:
-            if not li.is_online(user_profile.get("id", "")):
-                logger.info("Will restart lichess-bot")
+            is_online = li.is_online(user_profile.get("id", ""))
+            logger.debug(f"Online status check: bot is {'online' if is_online else 'offline'}")
+            if not is_online:
+                logger.info("Lichess reports bot is offline. Will restart lichess-bot")
                 stop.restart = True
             last_check_online_time.reset()
-        except (HTTPError, ReadTimeout):
-            pass
+        except (HTTPError, ReadTimeout, RequestsConnectionError) as e:
+            logger.warning(f"Online status check failed (network error: {type(e).__name__}). "
+                          f"Will retry soon. If this persists, check your internet connection.")
+            last_check_online_time.set_expiration(seconds(300))
 
 
 def sort_challenges(challenge_queue: MULTIPROCESSING_LIST_TYPE, challenge_config: Configuration) -> None:

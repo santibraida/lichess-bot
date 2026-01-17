@@ -147,8 +147,26 @@ class Lichess:
         self.rate_limit_timers: defaultdict[str, Timer] = defaultdict(Timer)
 
         # Confirm that the OAuth token has the proper permission to play on lichess
-        token_response = cast(TOKEN_TESTS_TYPE, self.api_post("token_test", data=token))
-        token_info = token_response.get(token)
+        # Retry token verification on network errors
+        import time as time_module
+        max_token_retries = 5
+        token_info = None
+        for attempt in range(1, max_token_retries + 1):
+            try:
+                token_response = cast(TOKEN_TESTS_TYPE, self.api_post("token_test", data=token))
+                token_info = token_response.get(token)
+                break
+            except (RemoteDisconnected, RequestsConnectionError, HTTPError, ReadTimeout) as e:
+                if attempt < max_token_retries:
+                    wait_time = 2 ** (attempt - 1)
+                    logger.warning(f"Token verification failed (attempt {attempt}/{max_token_retries}): {type(e).__name__}. "
+                                   f"Retrying in {wait_time} seconds...")
+                    time_module.sleep(wait_time)
+                else:
+                    logger.error(f"Token verification failed after {max_token_retries} attempts")
+                    raise RuntimeError("There was an error in retrieving information about the bot's token. "
+                                       "This could be a network issue. "
+                                       "Please check your internet connection and that the token is correct.") from e
 
         if not token_info:
             raise RuntimeError("There was an error in retrieving information about the bot's token. "
