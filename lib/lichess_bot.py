@@ -536,7 +536,7 @@ def check_online_status(li: lichess.Lichess, user_profile: UserProfileType, last
         except (HTTPError, ReadTimeout, RequestsConnectionError) as e:
             logger.warning(f"Online status check failed (network error: {type(e).__name__}). "
                           f"Will retry soon. If this persists, check your internet connection.")
-            last_check_online_time.set_expiration(seconds(300))
+            last_check_online_time = Timer(seconds(300))
 
 
 def sort_challenges(challenge_queue: MULTIPROCESSING_LIST_TYPE, challenge_config: Configuration) -> None:
@@ -1526,5 +1526,7 @@ def start_program() -> None:
                 logger.info("Termination requested - stopping restart cycle")
                 break
             time.sleep(10 if should_restart() else 0)
+    except RuntimeError as e:
+        logger.error(f"Quitting lichess-bot: {e}")
     except Exception:
         logger.exception("Quitting lichess-bot due to an error:")
