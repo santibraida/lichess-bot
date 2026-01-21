@@ -14,7 +14,7 @@ from lib.timer import Timer, seconds, sec_str
 from typing import cast
 import chess.engine
 from lib.lichess_types import (UserProfileType, REQUESTS_PAYLOAD_TYPE, GameType, PublicDataType, OnlineType,
-                       ChallengeType, TOKEN_TESTS_TYPE, BackoffDetails)
+                       ChallengeType, TokenTestType, BackoffDetails)
 
 
 ENDPOINTS = {
@@ -151,10 +151,12 @@ class Lichess:
         import time as time_module
         max_token_retries = 5
         token_info = None
+        token_response = None
         for attempt in range(1, max_token_retries + 1):
             try:
-                token_response = cast(TOKEN_TESTS_TYPE, self.api_post("token_test", data=token))
-                token_info = token_response.get(token)
+                token_response = self.api_post("token_test", data=token)
+                if token_response:
+                    token_info = token_response.get(token)
                 break
             except (RemoteDisconnected, RequestsConnectionError, HTTPError, ReadTimeout) as e:
                 if attempt < max_token_retries:
@@ -270,7 +272,7 @@ class Lichess:
                  headers: dict[str, str] | None = None,
                  params: dict[str, str] | None = None,
                  payload: REQUESTS_PAYLOAD_TYPE | None = None,
-                 raise_for_status: bool = True) -> ChallengeType | TOKEN_TESTS_TYPE | None:
+                 raise_for_status: bool = True) -> ChallengeType | TokenTestType | None:
         """
         Send a POST to lichess.org.
 
@@ -297,7 +299,7 @@ class Lichess:
         if raise_for_status:
             response.raise_for_status()
 
-        json_response: ChallengeType | TOKEN_TESTS_TYPE | None = response.json()
+        json_response: ChallengeType | TokenTestType | None = response.json()
         return json_response
 
     def get_path_template(self, endpoint_name: str) -> str:
